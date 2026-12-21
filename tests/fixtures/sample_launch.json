@@ -1,0 +1,36 @@
+{
+  // VS Code launch.json (JSONC) sample for RH850 U2B multi-core E2 Emulator
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "renesas-hardware",
+      "request": "launch",
+      "name": "RH850 U2B E2 HardwareDebug",
+      "program": "${workspaceFolder}/build/HardwareDebug/app.x",
+      /* Block comment with trailing comma test */
+      "target": {
+        "deviceFamily": "RH850",
+        "device": "R7F70254x_Fusa",
+        "debuggerType": "E2",
+        "serverParameters": [
+          "-umFreq=", "16.00",
+          "-ulpdType=", "4",
+          "-ulpdFreq=", "Default",
+          "-w", "1",
+          "-usupplyVoltage=", "0",
+          "-uocdID=", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+          "-uPTimerClock=", "16.00",
+          "-uCore=", "PE0|enable|256|main",
+          "-uCore=", "PE1|enable|257|main",
+          "-uSyncMode=", "async",
+        ],
+      },
+      "gdbArguments": ["-readnow"],
+    },
+    {
+      "type": "cppdbg",
+      "name": "Ignore Me",
+      "request": "launch",
+    }
+  ]
+}

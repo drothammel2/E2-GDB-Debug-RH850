@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<sfrfile device="R7F702300">
+  <module name="RLIN30" base="0xFFCF0000" description="LIN/UART Channel 0">
+    <register name="LWBR" address="0xFFCF0001" size="1" description="Baud Rate Select">
+      <bitfield name="LWBR0" bit="0" width="1" description="Clock select"/>
+      <bitfield name="LPRS" lsb="1" msb="3" description="Prescaler">
+        <enum name="DIV1" value="0"/>
+        <enum name="DIV2" value="1"/>
+        <enum name="DIV4" value="2"/>
+      </bitfield>
+    </register>
+    <register name="LCUC" addr="0xFFCF0008" bits="8" access="read-write" description="Control">
+      <bitfield name="OM0" bit="0" width="1" description="Mode bit 0"/>
+      <bitfield name="OM1" mask="0x02" description="Mode bit 1"/>
+    </register>
+  </module>
+</sfrfile>

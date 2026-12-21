@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<launchConfiguration type="com.renesas.cdt.launch.dsf.gdbremote.launchConfigurationType">
+    <stringAttribute key="org.eclipse.cdt.launch.PROGRAM_NAME" value="HardwareDebug/rh850_fsp_app.x"/>
+    <stringAttribute key="org.eclipse.cdt.launch.PROJECT_ATTR" value="rh850_fsp_app"/>
+    <stringAttribute key="com.renesas.cdt.core.targetDevice" value="R7F702300"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.debugger" value="E2 (RH850)"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.mainClockFreq" value="20.00"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.lpdType" value="LPD 4-pin"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.supplyVoltage" value="5.5V"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.securityID" value="0123456789ABCDEF0123456789ABCDEF"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.serialNumber" value="e2:_9es002310c"/>
+    <stringAttribute key="com.renesas.hardwaredebug.rh850.additionalGdbServerArgs" value="-uPTimerClock= 20.0 -uForceReset= 1"/>
+    <booleanAttribute key="com.renesas.hardwaredebug.rh850.powerTarget" value="true"/>
+    <booleanAttribute key="com.renesas.hardwaredebug.rh850.resetOnReload" value="true"/>
+    <booleanAttribute key="com.renesas.hardwaredebug.rh850.stopPeriEmu" value="true"/>
+    <listAttribute key="com.renesas.hardwaredebug.rh850.cores">
+        <listEntry value="PE0|enable|256|main"/>
+        <listEntry value="PE1|enable|257|61235"/>
+    </listAttribute>
+</launchConfiguration>

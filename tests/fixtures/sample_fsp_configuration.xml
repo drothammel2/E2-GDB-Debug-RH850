@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<rh850Configuration version="1.2.0">
+  <generalSettings>
+    <option id="config.bsp.device" value="R7F702300BFABB"/>
+    <option id="config.bsp.board" value="Y-RH850-U2A16-516PIN-PB"/>
+    <option id="config.toolchain.name" value="CC-RH"/>
+    <property id="config.toolchain.version" value="2.08.00"/>
+    <property id="config.bsp.cores" value="PE0,PE1,PE2,PE3"/>
+  </generalSettings>
+  <bspConfiguration>
+    <property id="config.bsp.stack_size" value="0x1000"/>
+    <property id="config.bsp.heap_size" value="0x2000"/>
+  </bspConfiguration>
+  <clockConfiguration>
+    <node id="clock.moscc" value="20000000"/>
+    <node id="clock.pll0" value="400000000"/>
+    <node id="clock.clk_cpu_pe0" value="400000000"/>
+    <node id="clock.clk_hsb" value="80000000"/>
+  </clockConfiguration>
+  <pinConfiguration>
+    <configSetting configurationId="P0_0" altId="RLIN30.TXD" mode="OUT"/>
+    <configSetting configurationId="P0_1" altId="RLIN30.RXD" mode="IN"/>
+    <configSetting configurationId="P10_2" altId="OSTM0.TOUT" mode="OUT"/>
+  </pinConfiguration>
+  <moduleConfiguration>
+    <module id="module.driver.ostm_on_ostm" displayName="OSTM Timer">
+      <property id="module.driver.ostm.name" value="g_timer0"/>
+      <property id="module.driver.ostm.channel" value="0"/>
+      <property id="module.driver.ostm.ipl" value="5"/>
+      <property id="module.driver.ostm.callback" value="timer0_callback"/>
+    </module>
+    <module id="module.driver.uart_on_rlin3" displayName="RLIN3 UART">
+      <property id="module.driver.uart.name" value="g_uart0"/>
+      <property id="module.driver.uart.baud" value="115200"/>
+      <property id="module.driver.uart.interrupt_priority" value="6"/>
+    </module>
+  </moduleConfiguration>
+  <icuConfiguration>
+    <property id="icu.eiint.076" value="INTOSTM0"/>
+  </icuConfiguration>
+</rh850Configuration>

@@ -1,0 +1,23 @@
+Renesas Optimizing Linker (V2.08.00)  21-Dec-2026 14:00:00
+
+*** Options ***
+-output=app.abs
+
+*** Mapping List ***
+
+SECTION                            START      END         SIZE   ALIGN
+.vector
+                                  00000000   000001ff       200   4
+.text                             00000200   000011ff      1000   4
+.const                            00001200   000013ff       200   4
+.data.R                           febf0000   febf00ff       100   4
+.bss                              febf0100   febf04ff       400   4
+.stack                            febf1000   febf1fff      1000   4
+
+*** Symbol List ***
+
+SECTION=.text
+  _Reset_Handler                  00000200         20   func ,g        cstart.obj
+  _main                           00000220        120   func ,g        main.obj
+  _g_counter                      febf0100          4   data ,g        main.obj
+  _g_status                       febf0104          4   data ,g        main.obj

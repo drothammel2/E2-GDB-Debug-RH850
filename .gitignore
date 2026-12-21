@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+/dist/
+/build/
+.venv/
+venv/
+env/
+
+# Testing / tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Logs / temporary artifacts
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Local user configs / binaries
+rh850_debug.local.json

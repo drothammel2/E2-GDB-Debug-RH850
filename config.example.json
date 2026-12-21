@@ -1,0 +1,67 @@
+{
+  "name": "RH850_U2A_MultiCore_FSP",
+  "project_dir": "C:/Projects/RH850_U2A_App",
+  "elf_path": "C:/Projects/RH850_U2A_App/build/HardwareDebug/RH850_U2A_App.x",
+  "map_path": "C:/Projects/RH850_U2A_App/build/HardwareDebug/RH850_U2A_App.map",
+  "fsp_config_xml": "C:/Projects/RH850_U2A_App/configuration.xml",
+  "register_files": [
+    "C:/Renesas/e2_studio/DebugComp/RH850/IoFiles/R7F702300.sfrx"
+  ],
+  "e2": {
+    "server_executable": null,
+    "gdb_executable": null,
+    "emulator": "E2",
+    "device": "R7F702300",
+    "serial_number": null,
+    "host": "127.0.0.1",
+    "port": 0,
+    "attach_existing_server": false,
+    "connection_timeout": 30,
+    "main_clock_mhz": 20.0,
+    "lpd_type": 4,
+    "lpd_freq_khz": "Default",
+    "power_target": false,
+    "supply_voltage": "3.3V",
+    "security_id": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "reset_on_reload": true,
+    "stop_peri_emu": false,
+    "ptimer_clock_mhz": 20.0,
+    "cores": [
+      {
+        "name": "PE0",
+        "state": "enable",
+        "core_id": 256,
+        "gdb_target": "main"
+      },
+      {
+        "name": "PE1",
+        "state": "enable",
+        "core_id": 257,
+        "gdb_target": "main"
+      }
+    ],
+    "sync_mode": "async",
+    "first_gdb": "main",
+    "trace_enable": ["PE0", "PE1"],
+    "trace_clock": {
+      "PE0": 400.0,
+      "PE1": 400.0
+    },
+    "renesas_handshake": true,
+    "non_stop": true
+  },
+  "build": {
+    "project_dir": "C:/Projects/RH850_U2A_App",
+    "build_system": "auto",
+    "preset_or_config": "HardwareDebug",
+    "build_dir": "C:/Projects/RH850_U2A_App/build",
+    "auto_convert_abs": true
+  },
+  "serial_channels": [
+    {
+      "name": "default",
+      "port": "COM5",
+      "baudrate": 115200
+    }
+  ]
+}
