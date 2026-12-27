@@ -9,12 +9,12 @@ from typing import Any
 
 from ..build.builder import convert_ccrh_abs_to_x
 from ..config import CoreConfig, E2ServerConfig, ProjectConfig
-from ..discovery import discover_renesas_environment
+from ..discovery import discover_renesas_environment, resolve_executable
 from ..exceptions import DebugError, E2ServerError, GdbMiError, SessionNotConnectedError
 from ..parsers.elf_map_parser import lookup_address_in_elf
 from ..parsers.register_db import RegisterDatabase
 from ..serial.monitor import SerialMonitorManager
-from .e2_server import E2ServerProcess
+from .e2_server import E2ServerProcess, patch_raw_server_args
 from .live_watch import LiveWatchManager
 from .mi_client import GdbMiClient, escape_mi_string
 from .mi_parser import extract_list, normalize_gdb_int, unwrap_mi_items
@@ -24,6 +24,17 @@ from .rh850_arch import (
     SYSTEM_REGISTER_GROUPS,
     build_fault_analysis,
 )
+
+
+def _get_reg_ci(regs: dict[str, str], name: str) -> str | None:
+    """Case-insensitive lookup of a register value from a GDB register dict."""
+    if name in regs:
+        return regs[name]
+    low = name.lower()
+    for k, v in regs.items():
+        if k.lower() == low:
+            return v
+    return None
 
 
 @dataclass
@@ -143,12 +154,15 @@ class DebugSessionManager:
 
         # Renesas monitor handshake (best-effort so both real e2-server-gdb and standard stubs work)
         if e2_cfg.renesas_handshake:
-            conn_out = await gdb.send_monitor("is_target_connected", check=False)
-            if conn_out:
-                notes.append(f"is_target_connected: {conn_out}")
-            cfg_out = await gdb.send_monitor("configuration_complete", check=False)
-            if cfg_out:
-                notes.append(f"configuration_complete: {cfg_out}")
+            for mon_cmd in (
+                "is_target_connected",
+                "configuration_complete",
+                "enable_stopped_notify_on_connect",
+                "enable_execute_on_connect",
+            ):
+                out = await gdb.send_monitor(mon_cmd, check=False)
+                if out and not out.upper().startswith("ERROR:"):
+                    notes.append(f"{mon_cmd}: {out}")
 
         return {"notes": notes}
 
@@ -176,8 +190,13 @@ class DebugSessionManager:
 
         cfg = self.project_config
         e2_data = cfg.e2.model_dump()
-        if e2_overrides:
-            e2_data.update({k: v for k, v in e2_overrides.items() if v is not None})
+        clean_overrides = {k: v for k, v in (e2_overrides or {}).items() if v is not None}
+        if clean_overrides:
+            e2_data.update(clean_overrides)
+            if e2_data.get("raw_server_args") and "raw_server_args" not in clean_overrides:
+                e2_data["raw_server_args"] = patch_raw_server_args(
+                    list(e2_data["raw_server_args"]), clean_overrides
+                )
         if attach_existing_server is not None:
             e2_data["attach_existing_server"] = attach_existing_server
         if server_host is not None:
@@ -187,7 +206,7 @@ class DebugSessionManager:
         e2_cfg = E2ServerConfig.model_validate(e2_data)
 
         env = discover_renesas_environment(cfg.project_dir)
-        gdb_exe = e2_cfg.gdb_executable or env.rh850_gdb
+        gdb_exe = resolve_executable(e2_cfg.gdb_executable, env.rh850_gdb, env.rh850_gdb_candidates)
         if not gdb_exe:
             raise DebugError(
                 "RH850 GDB executable not found. Set e2.gdb_executable, RH850_GDB env var, or install Renesas RH850 Debug Tools."
@@ -203,7 +222,9 @@ class DebugSessionManager:
             main_port = e2_cfg.port
             core_port_map: dict[str, int] = {}
         else:
-            server_exe = e2_cfg.server_executable or env.e2_server_gdb
+            server_exe = resolve_executable(
+                e2_cfg.server_executable, env.e2_server_gdb, env.e2_server_gdb_candidates
+            )
             if not server_exe:
                 raise E2ServerError(
                     "e2-server-gdb executable not found. Set e2.server_executable, RH850_E2_SERVER_GDB env var, or install Renesas e2 studio."
@@ -221,9 +242,9 @@ class DebugSessionManager:
                 "pid": srv_info.pid,
             }
 
-        enabled_cores = [c for c in e2_cfg.cores if c.state == "enable"]
+        enabled_cores = [c for c in e2_cfg.cores if c.is_enabled]
         if not enabled_cores:
-            enabled_cores = [CoreConfig(name="SINGLE_CORE", state="enable", core_id=1, gdb_target="main")]
+            enabled_cores = [CoreConfig(name="SINGLE_CORE", state="enabled", core_id=1, gdb_target="main")]
 
         # Determine whether cores use dedicated TCP ports or share the main GDB server port
         dedicated_ports: dict[str, int] = {}
@@ -243,6 +264,11 @@ class DebugSessionManager:
                     gdb = GdbMiClient(gdb_exe, extra_args=e2_cfg.extra_gdb_args)
                     init_res = await self._init_gdb_connection(gdb, host, c_port, c_elf, e2_cfg)
                     notes.extend([f"[{core.name}] {n}" for n in init_res["notes"]])
+                    th_res = await gdb.send_mi("-thread-info", check=False)
+                    threads = th_res.payload.get("threads", []) if th_res.ok else []
+                    if not isinstance(threads, list):
+                        threads = [threads]
+                    gdb.sync_thread_states(threads)
                     self.cores[core.name] = CoreSession(
                         core_name=core.name,
                         gdb=gdb,
@@ -263,6 +289,7 @@ class DebugSessionManager:
                 threads = th_res.payload.get("threads", []) if th_res.ok else []
                 if not isinstance(threads, list):
                     threads = [threads]
+                gdb.sync_thread_states(threads)
 
                 if len(enabled_cores) == 1 and not threads:
                     c = enabled_cores[0]
@@ -423,6 +450,11 @@ class DebugSessionManager:
             raise DebugError("No ELF/.x binary specified for flashing.")
 
         use_hs = bool(self.project_config and self.project_config.e2.renesas_handshake)
+        if cs.gdb.state == "running":
+            await cs.gdb.interrupt(
+                timeout=5.0,
+                thread_id=(cs.thread_id if cs.shared_gdb else None),
+            )
         out_notes: list[str] = []
         await cs.gdb.send_cli("set remotetimeout 300", check=False)
         try:
@@ -477,9 +509,16 @@ class DebugSessionManager:
 
         stop_info = None
         if halt_at_main:
-            await cs.gdb.send_mi("-break-insert -t main", check=False)
+            bp_res = await cs.gdb.send_mi("-break-insert -t -h main", check=False)
+            if not bp_res.ok:
+                await cs.gdb.send_mi("-break-insert -t main", check=False)
+            seq = cs.gdb.stop_seq
             await cs.gdb.send_mi("-exec-continue", check=False)
-            stop_info = await cs.gdb.wait_for_stop(timeout=10.0)
+            stop_info = await cs.gdb.wait_for_stop(
+                timeout=10.0,
+                after_seq=seq,
+                thread_id=(cs.thread_id if cs.shared_gdb else None),
+            )
         return {"core": cs.core_name, "mode": mode, "monitor_output": out, "stop": stop_info}
 
     async def list_cores_and_threads(self) -> dict[str, Any]:
@@ -498,6 +537,7 @@ class DebugSessionManager:
                 tlist = tres.payload.get("threads", []) if tres.ok else []
                 if not isinstance(tlist, list):
                     tlist = [tlist]
+                cs.gdb.sync_thread_states(tlist)
                 threads_by_gdb[gid] = tlist
             result_cores.append(
                 {
@@ -532,6 +572,7 @@ class DebugSessionManager:
 
     async def resume(self, *, wait: bool = False, timeout: float = 10.0, all_cores: bool = False, core: str | None = None) -> dict[str, Any]:
         cs = await self.resolve_core(core)
+        seq = cs.gdb.stop_seq
         cmd = "-exec-continue --all" if all_cores else "-exec-continue"
         res = await cs.gdb.send_mi(cmd, check=False)
         if not res.ok and all_cores:
@@ -540,22 +581,28 @@ class DebugSessionManager:
             raise GdbMiError(f"Continue failed: {res.error_message}")
         stop_event = None
         if wait:
-            stop_event = await cs.gdb.wait_for_stop(timeout=timeout)
+            stop_event = await cs.gdb.wait_for_stop(
+                timeout=timeout,
+                after_seq=seq,
+                thread_id=(cs.thread_id if cs.shared_gdb and not all_cores else None),
+            )
         return {"core": cs.core_name, "state": cs.gdb.state, "stop": stop_event}
 
     async def halt(self, *, timeout: float = 5.0, all_cores: bool = False, core: str | None = None) -> dict[str, Any]:
         cs = await self.resolve_core(core)
-        if all_cores:
-            res = await cs.gdb.send_mi("-exec-interrupt --all", check=False)
-            if res.ok:
-                stop = await cs.gdb.wait_for_stop(timeout=timeout)
-                return {"core": cs.core_name, "state": cs.gdb.state, "stop": stop}
-        stop = await cs.gdb.interrupt(timeout=timeout)
+        stop = await cs.gdb.interrupt(
+            timeout=timeout,
+            thread_id=(cs.thread_id if cs.shared_gdb and not all_cores else None),
+            all_threads=all_cores,
+        )
         return {"core": cs.core_name, "state": cs.gdb.state, "stop": stop}
 
     async def wait_for_stop(self, *, timeout: float = 10.0, core: str | None = None) -> dict[str, Any]:
         cs = await self.resolve_core(core)
-        stop = await cs.gdb.wait_for_stop(timeout=timeout)
+        stop = await cs.gdb.wait_for_stop(
+            timeout=timeout,
+            thread_id=(cs.thread_id if cs.shared_gdb else None),
+        )
         return {"core": cs.core_name, "state": cs.gdb.state, "stop": stop}
 
     async def step(self, kind: str, *, instruction: bool = False, count: int = 1, timeout: float = 10.0, core: str | None = None) -> dict[str, Any]:
@@ -568,15 +615,26 @@ class DebugSessionManager:
         cmd = cmd_map[kind]
         last_stop: dict[str, Any] | None = None
         iters = 1 if kind == "out" else max(1, count)
+        wait_tid = cs.thread_id if cs.shared_gdb else None
         for _ in range(iters):
+            seq = cs.gdb.stop_seq
             await cs.gdb.send_mi(cmd, timeout=timeout, check=True)
-            last_stop = await cs.gdb.wait_for_stop(timeout=timeout)
+            last_stop = await cs.gdb.wait_for_stop(
+                timeout=timeout,
+                after_seq=seq,
+                thread_id=wait_tid,
+            )
         return {"core": cs.core_name, "kind": kind, "instruction": instruction, "stop": last_stop}
 
     async def run_until(self, location: str, *, timeout: float = 15.0, core: str | None = None) -> dict[str, Any]:
         cs = await self.resolve_core(core)
+        seq = cs.gdb.stop_seq
         await cs.gdb.send_mi(f"-exec-until {location}", timeout=timeout, check=True)
-        stop = await cs.gdb.wait_for_stop(timeout=timeout)
+        stop = await cs.gdb.wait_for_stop(
+            timeout=timeout,
+            after_seq=seq,
+            thread_id=(cs.thread_id if cs.shared_gdb else None),
+        )
         return {"core": cs.core_name, "location": location, "stop": stop}
 
     async def jump_to(self, location: str, *, core: str | None = None) -> dict[str, Any]:
@@ -593,8 +651,13 @@ class DebugSessionManager:
         cs = await self.resolve_core(core)
         flags = "-t -h" if hardware else "-t"
         bp = await cs.gdb.send_mi(f"-break-insert {flags} {function}", check=True)
+        seq = cs.gdb.stop_seq
         await cs.gdb.send_mi("-exec-continue", check=True)
-        stop = await cs.gdb.wait_for_stop(timeout=timeout)
+        stop = await cs.gdb.wait_for_stop(
+            timeout=timeout,
+            after_seq=seq,
+            thread_id=(cs.thread_id if cs.shared_gdb else None),
+        )
         return {"core": cs.core_name, "function": function, "breakpoint": bp.payload.get("bkpt"), "stop": stop}
 
     # --- Breakpoints & Watchpoints ---
@@ -610,20 +673,28 @@ class DebugSessionManager:
         core: str | None = None,
     ) -> dict[str, Any]:
         cs = await self.resolve_core(core)
-        flags: list[str] = []
+        base_flags: list[str] = []
         if hardware:
-            flags.append("-h")
+            base_flags.append("-h")
         if temporary:
-            flags.append("-t")
+            base_flags.append("-t")
         if condition:
-            flags.append(f'-c "{escape_mi_string(condition)}"')
+            base_flags.append(f'-c "{escape_mi_string(condition)}"')
         if ignore_count is not None and ignore_count > 0:
-            flags.append(f"-i {ignore_count}")
-        if cs.shared_gdb and cs.thread_id:
+            base_flags.append(f"-i {ignore_count}")
+
+        loc_arg = f'"{escape_mi_string(location)}"' if (" " in location or "\\" in location) else location
+        flags = list(base_flags)
+        use_thread_flag = bool(cs.shared_gdb and cs.thread_id)
+        if use_thread_flag:
             flags.append(f"-p {cs.thread_id}")
-        flag_str = " ".join(flags)
-        cmd = f"-break-insert {flag_str} {location}".replace("  ", " ")
-        res = await cs.gdb.send_mi(cmd, check=True)
+        cmd = f"-break-insert {' '.join(flags)} {loc_arg}".replace("  ", " ")
+        res = await cs.gdb.send_mi(cmd, check=False)
+        if not res.ok and use_thread_flag:
+            fallback_cmd = f"-break-insert {' '.join(base_flags)} {loc_arg}".replace("  ", " ")
+            res = await cs.gdb.send_mi(fallback_cmd, check=True)
+        elif not res.ok:
+            raise GdbMiError(f"GDB command failed ({cmd}): {res.error_message}")
         return {"core": cs.core_name, "breakpoint": res.payload.get("bkpt", res.payload)}
 
     async def set_watchpoint(
@@ -682,13 +753,19 @@ class DebugSessionManager:
 
     async def get_locals(self, *, include_args: bool = True, frame: int | None = None, core: str | None = None) -> dict[str, Any]:
         cs = await self.resolve_core(core)
-        if frame is not None:
-            await cs.gdb.send_mi(f"-stack-select-frame {frame}", check=True)
+        lvl = frame
+        if lvl is not None:
+            await cs.gdb.send_mi(f"-stack-select-frame {lvl}", check=True)
         res = await cs.gdb.send_mi("-stack-list-locals --simple-values", check=True)
         locals_list = extract_list(res.payload, "locals")
         args_list: list[Any] = []
         if include_args:
-            ares = await cs.gdb.send_mi("-stack-list-arguments --simple-values 0 0", check=False)
+            if lvl is None:
+                info = await cs.gdb.send_mi("-stack-info-frame", check=False)
+                f_info = info.payload.get("frame") if info.ok else None
+                parsed_lvl = normalize_gdb_int(f_info.get("level")) if isinstance(f_info, dict) else None
+                lvl = parsed_lvl if parsed_lvl is not None else 0
+            ares = await cs.gdb.send_mi(f"-stack-list-arguments --simple-values {lvl} {lvl}", check=False)
             if ares.ok:
                 stack_args = unwrap_mi_items(extract_list(ares.payload, "stack-args"), "frame")
                 if stack_args:
@@ -755,14 +832,15 @@ class DebugSessionManager:
         mode = 1 if mixed else 0
         if start_addr is None:
             pc_res = await cs.gdb.read_registers_by_names(["pc"])
-            pc_val = normalize_gdb_int(pc_res.get("pc"))
+            pc_val = normalize_gdb_int(_get_reg_ci(pc_res, "pc"))
             if pc_val is None:
                 raise DebugError("Cannot determine current PC for disassembly.")
             start_int = pc_val
         else:
             start_int = normalize_gdb_int(start_addr)
             if start_int is None:
-                ev = await cs.gdb.send_mi(f"-data-evaluate-expression {start_addr}", check=True)
+                escaped = escape_mi_string(start_addr)
+                ev = await cs.gdb.send_mi(f'-data-evaluate-expression "{escaped}"', check=True)
                 start_int = normalize_gdb_int(ev.payload.get("value"))
                 if start_int is None:
                     raise DebugError(f"Cannot resolve address expression: {start_addr}")
@@ -812,7 +890,8 @@ class DebugSessionManager:
         cs = await self.resolve_core(core)
         await cs.gdb.send_cli(f"set ${name} = {value}", check=True)
         updated = await cs.gdb.read_registers_by_names([name])
-        return {"core": cs.core_name, "register": name, "value": updated.get(name, value)}
+        val_out = _get_reg_ci(updated, name)
+        return {"core": cs.core_name, "register": name, "value": val_out if val_out is not None else value}
 
     async def read_rh850_system_registers(
         self,
@@ -951,7 +1030,8 @@ class DebugSessionManager:
         cs = await self.resolve_core(core)
         addr = address if isinstance(address, int) else normalize_gdb_int(address)
         if addr is None:
-            ev = await cs.gdb.send_mi(f"-data-evaluate-expression {address}", check=True)
+            escaped = escape_mi_string(address)
+            ev = await cs.gdb.send_mi(f'-data-evaluate-expression "{escaped}"', check=True)
             addr = normalize_gdb_int(ev.payload.get("value"))
         if addr is None:
             raise DebugError(f"Invalid memory address: {address}")
@@ -1163,7 +1243,7 @@ class DebugSessionManager:
 
         used_bytes = stack_size - unused_bytes
         sp_regs = await cs.gdb.read_registers_by_names(["r3"])
-        sp_val = normalize_gdb_int(sp_regs.get("r3"))
+        sp_val = normalize_gdb_int(_get_reg_ci(sp_regs, "r3"))
         sp_in_bounds = (start <= sp_val <= start + stack_size) if sp_val is not None else None
         pct = round((used_bytes / stack_size) * 100.0, 2) if stack_size > 0 else 0.0
         return {

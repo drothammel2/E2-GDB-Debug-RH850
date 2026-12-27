@@ -12,7 +12,7 @@ Entwickelt für **Windows 10/11** (lokaler E2 per USB, **CC-RH** Compiler, **Mul
 | Kategorie | Tools |
 | --- | --- |
 | **1. Umgebung & Projekt** | `doctor_environment`, `discover_project_configs`, `import_launch_config` (VS Code `launch.json`/JSONC, e² studio `.launch` XML, `[Raw options]`), `inspect_fsp_project` (`configuration.xml`: Clocks, Pins, Stacks, Interrupts), `inspect_binary` (ELF/`.x`/`.abs` & CC-RH `.map`), `save_or_get_config` |
-| **2. Session & E2 Lifecycle** | `connect_target`, `disconnect_target`, `session_status`, `get_server_logs`, `flash_program`, `reset_target`, `list_cores_and_threads`, `select_core` |
+| **2. Session & E2 Lifecycle** | `connect_target`, `disconnect_target`, `smoke_test_target`, `session_status`, `get_server_logs`, `flash_program`, `reset_target`, `list_cores_and_threads`, `select_core` |
 | **3. Execution Control** | `resume`, `halt`, `wait_for_stop`, `step_into`, `step_over`, `step_out`, `run_until`, `jump_to`, `run_to_function` |
 | **4. Breakpoints & Watchpoints** | `set_breakpoint` (HW-Breakpoint Standard für Flash), `set_watchpoint`, `list_breakpoints`, `delete_breakpoint`, `toggle_breakpoint`, `set_breakpoint_condition` |
 | **5. Inspektion & Disassembly** | `get_backtrace`, `select_frame`, `get_locals`, `evaluate_expression`, `set_variable`, `get_source_context`, `disassemble`, `resolve_symbol` |
@@ -131,6 +131,32 @@ Der Server unterstützt beide Multi-Core-Varianten von `e2-server-gdb`:
 | GDB lädt CC-RH `.abs` nicht | `renesas_cc_converter.exe` erzeugt die GDB-kompatible `.x`-Datei (`convert_ccrh_binary` oder automatisch bei `build_project` / `connect_target`). |
 | Flash-Breakpoint schlägt fehl | Auf internem Flash immer Hardware-Breakpoints verwenden (`hardware=true`, Standard). |
 | Peripherie-Write zeigt keine Wirkung | Exakte Busbreite prüfen (`word_size=1\|2\|4` bzw. über `write_peripheral_register`, das `size_bits` aus SVD/SFRX nutzt). |
+
+---
+
+## Hardware-Smoke-Test (z. B. RH850/U2A Starter Kit)
+
+Zum schnellen Prüfen der realen Verbindung zwischen Windows-PC, **E2 Emulator** und **RH850/U2A Starter Kit** (`Y-ASK-RH850U2A`, 20 MHz Quarz, 4-Pin LPD, externe Stromversorgung `-w 0`) gibt es den integrierten `--smoke-test`-Modus sowie das MCP-Tool `smoke_test_target`:
+
+```powershell
+# U2A16 Single-Core (PE0)
+.venv\Scripts\rh850-e2-mcp.exe --smoke-test --preset u2a16-single
+
+# U2A16 Multi-Core (PE0-PE3)
+.venv\Scripts\rh850-e2-mcp.exe --smoke-test --preset u2a16
+
+# U2A8 (4 Cores) oder U2A6 (2 Cores)
+.venv\Scripts\rh850-e2-mcp.exe --smoke-test --preset u2a8
+.venv\Scripts\rh850-e2-mcp.exe --smoke-test --preset u2a6
+
+# Mit originaler [Raw options]-Zeile aus e² studio
+.venv\Scripts\rh850-e2-mcp.exe --smoke-test --raw-options "[Raw options] : -g E2 ..."
+
+# Oder direkt aus einer e² studio .launch / VS Code launch.json Datei (+ optionalem Flash)
+.venv\Scripts\rh850-e2-mcp.exe --smoke-test --launch-file "C:\Projects\MyRH850App\MyApp HardwareDebug.launch" --elf "C:\Projects\MyRH850App\HardwareDebug\MyApp.x" --flash --verify
+```
+
+Für maschinenlesbare Ausgaben kann `--json` angehängt werden (Exit-Code `0` bei Erfolg, `1` bei Fehler inkl. Logs und konkreten Fehlerhinweisen).
 
 ---
 

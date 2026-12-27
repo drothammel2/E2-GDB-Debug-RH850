@@ -17,11 +17,13 @@ from .config import (
     BuildConfig,
     CoreConfig,
     ProjectConfig,
+    get_starter_kit_preset,
     load_project_config,
     save_project_config,
 )
 from .discovery import discover_renesas_environment
 from .exceptions import DebugError
+from .gdb.e2_server import patch_raw_server_args
 from .gdb.rh850_arch import GPR_ALIASES, GPR_NAMES, SYSTEM_REGISTER_GROUPS
 from .gdb.session_manager import DebugSessionManager
 from .parsers.elf_map_parser import inspect_elf_binary, lookup_address_in_elf, parse_ccrh_map_file
@@ -31,6 +33,7 @@ from .parsers.launch_parser import (
     parse_raw_server_options,
     parse_vscode_launch_json,
 )
+from .smoke_test import run_smoke_test
 
 F = TypeVar("F", bound=Callable[..., Awaitable[Any]])
 
@@ -290,6 +293,72 @@ def create_mcp_server(
     async def disconnect_target() -> dict[str, Any]:
         """Disconnect GDB client(s) and stop the managed e2-server-gdb process."""
         return await session.disconnect()
+
+    @mcp.tool()
+    @_wrap_errors
+    async def smoke_test_target(
+        preset: Literal["u2a16", "u2a16-single", "u2a8", "u2a6"] | None = None,
+        device: str | None = None,
+        emulator: str | None = None,
+        main_clock_mhz: float | None = None,
+        lpd_type: int | None = None,
+        power_target: bool | None = None,
+        supply_voltage: Literal["3.3V", "5.5V"] | None = None,
+        elf_path: str | None = None,
+        flash: bool = False,
+        verify: bool = False,
+        read_addr: str | None = None,
+        startup_timeout: float = 25.0,
+        keep_connected: bool = False,
+    ) -> dict[str, Any]:
+        """Run an end-to-end E2 Emulator + RH850 target verification smoke test (supports U2A Starter Kit presets)."""
+        if preset is not None:
+            cfg = get_starter_kit_preset(preset)
+            if session.project_config is not None:
+                if session.project_config.e2.server_executable:
+                    cfg.e2.server_executable = session.project_config.e2.server_executable
+                if session.project_config.e2.gdb_executable:
+                    cfg.e2.gdb_executable = session.project_config.e2.gdb_executable
+                if session.project_config.project_dir:
+                    cfg.project_dir = session.project_config.project_dir
+        elif session.project_config is not None:
+            cfg = session.project_config.model_copy(deep=True)
+        else:
+            cfg = ProjectConfig()
+
+        overrides: dict[str, Any] = {}
+        if device is not None:
+            cfg.e2.device = device
+            overrides["device"] = device
+        if emulator is not None:
+            cfg.e2.emulator = emulator
+            overrides["emulator"] = emulator
+        if main_clock_mhz is not None:
+            cfg.e2.main_clock_mhz = main_clock_mhz
+            overrides["main_clock_mhz"] = main_clock_mhz
+        if lpd_type is not None:
+            cfg.e2.lpd_type = lpd_type
+            overrides["lpd_type"] = lpd_type
+        if power_target is not None:
+            cfg.e2.power_target = power_target
+            overrides["power_target"] = power_target
+        if supply_voltage is not None:
+            cfg.e2.supply_voltage = supply_voltage
+            overrides["supply_voltage"] = supply_voltage
+        if elf_path is not None:
+            cfg.elf_path = elf_path
+        if overrides and cfg.e2.raw_server_args:
+            cfg.e2.raw_server_args = patch_raw_server_args(cfg.e2.raw_server_args, overrides)
+
+        return await run_smoke_test(
+            cfg,
+            session=session,
+            flash=flash,
+            verify=verify,
+            read_addr=read_addr,
+            startup_timeout=startup_timeout,
+            keep_connected=keep_connected,
+        )
 
     @mcp.tool()
     @_wrap_errors

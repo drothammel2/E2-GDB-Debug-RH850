@@ -178,3 +178,279 @@ def test_inspect_real_elf_binary(tmp_path: Path):
 
     lookup = lookup_address_in_elf(elf_out, g_addr)
     assert lookup["symbol"]["name"] == "g_magic"
+
+
+def test_parse_vscode_launch_dict_bool_params_and_disabled_cores(tmp_path: Path):
+    lp = tmp_path / "launch.json"
+    lp.write_text(
+        json.dumps(
+            {
+                "version": "0.2.0",
+                "configurations": [
+                    {
+                        "name": "U2A Dict Bool",
+                        "type": "renesas-hardware",
+                        "request": "launch",
+                        "program": "${workspaceFolder}/build/app.x",
+                        "target": {
+                            "deviceFamily": "RH850",
+                            "debuggerType": "E2",
+                            "device": "R7F702300",
+                            "serverParameters": {
+                                "-w": True,
+                                "-uresetOnReload=": False,
+                                "--english": True,
+                                "-l": False,
+                                "-umFreq=": 20.0,
+                            },
+                            "cores": [
+                                {"name": "PE0", "state": "enable", "coreId": 256, "gdbTarget": "main"},
+                                {"name": "PE1", "state": "enabled", "coreId": 257, "gdbTarget": "main"},
+                            ],
+                            "disabledCores": ["PE1"],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    configs = parse_vscode_launch_json(lp, workspace_dir=str(tmp_path))
+    assert len(configs) == 1
+    e2 = configs[0].e2
+    assert e2.power_target is True
+    assert e2.reset_on_reload is False
+    assert e2.english is True
+    assert e2.main_clock_mhz == 20.0
+    assert e2.extra_server_args == []
+    assert e2.cores[0].state == "enabled"
+    assert e2.cores[0].is_enabled is True
+    assert e2.cores[1].state == "disabled"
+    assert e2.cores[1].is_enabled is False
+
+
+def test_parse_raw_server_options_endian_and_listen_flag():
+    raw = "-g E2 -t R7F702300 -n 0 -l -uCore= PE0|enabled|256|main"
+    e2 = parse_raw_server_options(raw)
+    assert e2.endian == "little"
+    assert e2.listen_flag is True
+    assert e2.extra_server_args == []
+    assert len(e2.cores) == 1
+    assert e2.cores[0].state == "enabled"
+
+
+def test_parse_fsp_v11_real_schema(tmp_path: Path):
+    xml_path = tmp_path / "configuration.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<raConfiguration version="12">
+  <generalSettings>
+    <option key="#Board#" value="board.custom"/>
+    <option key="CPU" value="RH850U2Ax"/>
+    <option key="Core" value="G4MH_CPU0"/>
+    <option key="#TargetName#" value="R7F702300BEBBC-C"/>
+    <option key="#DeviceCommand#" value="R7F702300B"/>
+    <option key="#RTOS#" value="rtos.awsfreertos"/>
+    <option key="#FSPVersion#" value="1.1.0"/>
+    <option key="#SELECTED_TOOLCHAIN#" value="Renesas_CCRH"/>
+    <option key="#ToolchainVersion#" value="v2.08.00"/>
+  </generalSettings>
+  <raClockConfiguration>
+    <node id="board.clock.node.clk_mosc.clk_freq.select" option="board.clock.clk_mosc.clk_freq.select.20m"/>
+    <node id="board.clock.node.ckdivmd.cpu_freq.select" option="board.clock.ckdivmd.cpu_freq.select.400m"/>
+  </raClockConfiguration>
+  <raModuleConfiguration>
+    <module id="module.driver.uart_on_rlin3_uart.1">
+      <property id="module.driver.uart.name" value="g_uart2"/>
+      <property id="module.driver.uart.callback" value="uart2_callback"/>
+      <property id="module.driver.uart.txi_ipl" value="board.icu.common.irq.priority12"/>
+      <property id="module.driver.uart.interrupt_sel_mux" value="INTSEL_DISABLED"/>
+    </module>
+    <module id="module.bsp.cpu_config.0">
+      <property id="config.bsp.qos.interrupt" value="_disabled"/>
+      <property id="config.bsp.qos.p_callback" value="NULL"/>
+      <property id="config.bsp.interrupt.nested" value="config.bsp.interrupt.nested.enable"/>
+    </module>
+  </raModuleConfiguration>
+  <raPinConfiguration>
+    <symbolicName propertyId="p2_1.symbolic_name" value="LED4"/>
+    <pincfg active="false" name="INACTIVE.pincfg" selected="false">
+      <configSetting altId="p99_0.unused" configurationId="p99_0"/>
+    </pincfg>
+    <pincfg active="true" name="R7F702300BEBBC-C.pincfg" selected="true">
+      <configSetting altId="p2_1.output.low" configurationId="p2_1"/>
+      <configSetting altId="p02_7.rlin32.rlin32tx" configurationId="p02_7"/>
+    </pincfg>
+  </raPinConfiguration>
+</raConfiguration>
+""",
+        encoding="utf-8",
+    )
+    summary = parse_fsp_configuration_xml(xml_path)
+    assert summary.fsp_version == "1.1.0"
+    assert summary.device == "R7F702300BEBBC-C"
+    assert summary.device_command == "R7F702300B"
+    assert summary.cpu_family == "RH850U2Ax"
+    assert summary.rtos == "rtos.awsfreertos"
+    assert summary.toolchain == "Renesas_CCRH"
+    assert summary.toolchain_version == "v2.08.00"
+    assert summary.cores == ["G4MH_CPU0"]
+    assert len(summary.clocks) == 2
+    assert summary.clocks["board.clock.node.clk_mosc.clk_freq.select"].endswith(".20m")
+    assert summary.pin_symbols == {"p2_1": "LED4"}
+    assert [p.pin_id for p in summary.pins] == ["p2_1", "p02_7"]
+    assert summary.pins[0].properties["symbolic_name"] == "LED4"
+    intr_vals = {i.value for i in summary.interrupts}
+    assert "uart2_callback" in intr_vals
+    assert "board.icu.common.irq.priority12" in intr_vals
+    assert "_disabled" not in intr_vals
+    assert "NULL" not in intr_vals
+    assert "INTSEL_DISABLED" not in intr_vals
+    assert "FSP=1.1.0" in summary.summary_text
+    assert "DeviceCommand=R7F702300B" in summary.summary_text
+    assert "RTOS: rtos.awsfreertos" in summary.summary_text
+
+
+def test_parse_real_e2studio_launch_xml_structure(tmp_path: Path):
+    debug_dir = tmp_path / "Debug"
+    debug_dir.mkdir()
+    proj_elf = debug_dir / "real_app.x"
+    proj_elf.write_bytes(b"\x7fELF")
+
+    lp = tmp_path / "real_app Debug.launch"
+    lp.write_text(
+        """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<launchConfiguration type="com.renesas.cdt.launch.dsf.gdbremote.launchConfigurationType">
+    <intAttribute key="com.renesas.cdt.core.connectionTimeout" value="120"/>
+    <stringAttribute key="com.renesas.cdt.core.ipAddress" value="localhost"/>
+    <stringAttribute key="com.renesas.cdt.core.jtagDevice" value="E2 (RH850)"/>
+    <stringAttribute key="com.renesas.cdt.core.jtagDeviceId" value="com.renesas.hardwaredebug.rh850.e2.e2rh850"/>
+    <listAttribute key="com.renesas.cdt.core.listGDBExe">
+        <listEntry value="v850-elf-gdb"/>
+    </listAttribute>
+    <stringAttribute key="com.renesas.cdt.core.serverParam" value="-g E2 -t R7F702300B -uConnectionTimeout= 30 -umFreq= 20.00 -ulpdType= &quot;4&quot; -w 0 -usupplyVoltage= 0 -uWorkRamAddress= &quot;0xfde07000&quot;"/>
+    <booleanAttribute key="com.renesas.cdt.core.startServer" value="true"/>
+    <stringAttribute key="com.renesas.cdt.core.targetDevice" value="R7F702300B"/>
+    <stringAttribute key="com.renesas.cdt.launch.dsf.SyncMode" value="async"/>
+    <listAttribute key="com.renesas.cdt.launch.dsf.coreSettings">
+        <listEntry value="PE0|enabled"/>
+        <listEntry value="PE1|disabled"/>
+        <listEntry value="PE2|disabled"/>
+        <listEntry value="PE3|disabled"/>
+    </listAttribute>
+    <booleanAttribute key="com.renesas.hardwaredebug.e1rh850.e1_pwr" value="true"/>
+    <stringAttribute key="com.renesas.hardwaredebug.e1rh850.mainFreq" value="8.00"/>
+    <intAttribute key="com.renesas.hardwaredebug.rh850.e2.connection_type" value="15"/>
+    <listAttribute key="com.renesas.hardwaredebug.rh850.e2.debug_context">
+        <listEntry value="PE0|0,0,Guest (GPID0)|8,0,Host"/>
+    </listAttribute>
+    <booleanAttribute key="org.eclipse.cdt.debug.gdbjtag.core.useProjBinaryForImage" value="true"/>
+    <booleanAttribute key="org.eclipse.cdt.dsf.gdb.NON_STOP" value="true"/>
+    <stringAttribute key="org.eclipse.cdt.dsf.gdb.DEBUG_NAME" value="v850-elf-gdb"/>
+    <stringAttribute key="org.eclipse.cdt.launch.PROGRAM_NAME" value=""/>
+    <stringAttribute key="org.eclipse.cdt.launch.PROJECT_ATTR" value="real_app"/>
+</launchConfiguration>
+""",
+        encoding="utf-8",
+    )
+    cfg = parse_e2studio_launch_xml(lp, workspace_dir=str(tmp_path))
+    assert cfg.e2.emulator == "E2"
+    assert cfg.e2.device == "R7F702300B"
+    assert cfg.e2.host == "127.0.0.1"
+    assert cfg.e2.connection_timeout == 30
+    assert cfg.e2.main_clock_mhz == 20.0
+    assert cfg.e2.lpd_type == 4
+    assert cfg.e2.power_target is False
+    assert cfg.e2.supply_voltage == "3.3V"
+    assert cfg.e2.work_ram_address == "0xfde07000"
+    assert cfg.e2.non_stop is True
+    assert cfg.e2.gdb_executable == "v850-elf-gdb"
+    assert cfg.elf_path == str(proj_elf.resolve())
+    assert [(c.name, c.state, c.core_id) for c in cfg.e2.cores] == [
+        ("PE0", "enabled", 256),
+        ("PE1", "disabled", 257),
+        ("PE2", "disabled", 258),
+        ("PE3", "disabled", 259),
+    ]
+
+
+def test_svd_dim_expansion_and_renesas_lookups(tmp_path: Path):
+    svd_path = tmp_path / "u2a_mini.svd"
+    svd_path.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<device schemaVersion="1.1">
+  <name>R7F7023x</name>
+  <peripherals>
+    <peripheral>
+      <name>R_OSTM0</name>
+      <baseAddress>0xFFBF0000</baseAddress>
+      <registers>
+        <register>
+          <name>OSTMnCMP</name>
+          <addressOffset>0x0</addressOffset>
+          <size>32</size>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>R_PORT</name>
+      <baseAddress>0xFFD90000</baseAddress>
+      <registers>
+        <register>
+          <dim>3</dim>
+          <dimIncrement>0x40</dimIncrement>
+          <dimIndex>0-2</dimIndex>
+          <name>P%s</name>
+          <addressOffset>0x0</addressOffset>
+          <size>16</size>
+          <fields>
+            <field><name>B0</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>R_CANFD0</name>
+      <baseAddress>0xFFD00000</baseAddress>
+      <registers>
+        <register>
+          <dim>2</dim>
+          <dimIncrement>0x10</dimIncrement>
+          <dimIndex>0-1</dimIndex>
+          <name>CFDC%sNCFG</name>
+          <addressOffset>0x0</addressOffset>
+          <size>32</size>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>R_INTC1</name>
+      <baseAddress>0xFFFC0000</baseAddress>
+      <registers>
+        <register>
+          <dim>4</dim>
+          <dimIncrement>0x2</dimIncrement>
+          <name>EIC[%s]</name>
+          <addressOffset>0x0</addressOffset>
+          <size>16</size>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+""",
+        encoding="utf-8",
+    )
+    db = RegisterDatabase()
+    db.load_file(svd_path)
+
+    # R_ prefix fallback
+    assert db.get_register("OSTM0", "OSTMnCMP").address == 0xFFBF0000
+    # %s dim expansion
+    assert db.get_register("PORT", "P0").address == 0xFFD90000
+    assert db.get_register("PORT", "P2").address == 0xFFD90080
+    assert db.get_register("CANFD0", "CFDC1NCFG").address == 0xFFD00010
+    # [%s] dim expansion + bracket-stripped lookup
+    assert db.get_register("INTC1", "EIC[0]").address == 0xFFFC0000
+    assert db.get_register("INTC1", "EIC0").address == 0xFFFC0000
+    assert db.get_register("INTC1", "EIC3").address == 0xFFFC0006

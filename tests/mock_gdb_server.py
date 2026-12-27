@@ -12,6 +12,14 @@ import time
 
 def run_fake_e2_server(argv: list[str]) -> int:
     """Fake e2-server-gdb: echoes raw options, optionally fails, or listens on TCP port(s)."""
+    if "--fail-error-code" in argv:
+        print("GDBServer for Renesas targets.", flush=True)
+        print(
+            "Version Information: GDB action 'connect to target', has failed with error code, 0x00000d05",
+            flush=True,
+        )
+        return 1
+
     if "--fail-connect" in argv or any("FAIL_DEV" in a for a in argv):
         print("GDBServer for Renesas targets.", flush=True)
         print(
@@ -20,6 +28,9 @@ def run_fake_e2_server(argv: list[str]) -> int:
             flush=True,
         )
         return 1
+
+    real_output = "--renesas-real-output" in argv
+    strict_single = "--single-client-strict" in argv
 
     port = 0
     core_ports: list[tuple[str, int]] = []
@@ -46,9 +57,38 @@ def run_fake_e2_server(argv: list[str]) -> int:
     actual_port = main_sock.getsockname()[1]
     socks.append(main_sock)
 
+    if strict_single:
+        def _watch_probe() -> None:
+            try:
+                conn, _addr = main_sock.accept()
+                conn.settimeout(0.3)
+                try:
+                    data = conn.recv(16)
+                except TimeoutError:
+                    data = b"alive"
+                conn.close()
+                if data == b"":
+                    print("Error: client disconnected prematurely (destructive TCP probe)", flush=True)
+                    os._exit(2)
+            except OSError:
+                return
+
+        threading.Thread(target=_watch_probe, daemon=True).start()
+
     print("GDBServer for Renesas targets.", flush=True)
     print(f"Raw options : {' '.join(argv)}", flush=True)
-    if core_ports:
+    if real_output:
+        print("Finished target connection.", flush=True)
+        for cname, cport in core_ports:
+            print(f"{cname}: {cport}", flush=True)
+            if cport != actual_port:
+                cs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                cs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                cs.bind(("127.0.0.1", cport))
+                cs.listen(4)
+                socks.append(cs)
+        print(f"GDB: {actual_port}", flush=True)
+    elif core_ports:
         for cname, cport in core_ports:
             print(f"{cname} Waiting for GDB connection on port {cport}", flush=True)
             if cport != actual_port:
@@ -124,10 +164,18 @@ RH850_REGS = [
 class FakeRh850GdbMi:
     """In-process simulated RH850 multi-core GDB/MI2 engine."""
 
-    def __init__(self, port_label: str = "main", fault_on_pe1: bool = True) -> None:
+    def __init__(
+        self,
+        port_label: str = "main",
+        fault_on_pe1: bool = True,
+        uppercase_regs: bool = False,
+        no_initial_stop: bool = False,
+    ) -> None:
         self.port_label = port_label
         self.active_thread = "1"
         self.state = "halted"
+        self.uppercase_regs = uppercase_regs
+        self.no_initial_stop = no_initial_stop
         self.mem: dict[int, int] = {}  # addr -> byte
         self.lock = threading.Lock()
         self.running_counter_enabled = True
@@ -250,14 +298,19 @@ class FakeRh850GdbMi:
         if cmd.startswith("-target-select"):
             self._emit(f'{tok}^connected')
             self.state = "halted"
-            self._emit(f'*stopped,reason="signal-received",thread-id="{self.active_thread}",frame={{addr="0x00000220",func="main",args=[],file="main.c",line="12"}}')
+            if not self.no_initial_stop:
+                self._emit(
+                    f'*stopped,reason="signal-received",thread-id="{self.active_thread}",'
+                    f'frame={{addr="0x00000220",func="main",args=[],file="main.c",line="12"}}'
+                )
             return True
 
         if cmd.startswith("-thread-info"):
+            t_state = "stopped" if self.state == "halted" else "running"
             self._emit(
                 f'{tok}^done,threads=['
-                f'{{id="1",target-id="PE0",name="PE0",state="{self.state}",frame={{addr="0x{self.regs["1"]["pc"]:08x}",func="main",file="main.c",line="12"}}}},'
-                f'{{id="2",target-id="PE1",name="PE1",state="{self.state}",frame={{addr="0x{self.regs["2"]["pc"]:08x}",func="fault_func",file="core1.c",line="44"}}}}'
+                f'{{id="1",target-id="PE0",name="PE0",state="{t_state}",frame={{addr="0x{self.regs["1"]["pc"]:08x}",func="main",file="main.c",line="12"}}}},'
+                f'{{id="2",target-id="PE1",name="PE1",state="{t_state}",frame={{addr="0x{self.regs["2"]["pc"]:08x}",func="fault_func",file="core1.c",line="44"}}}}'
                 f'],current-thread-id="{self.active_thread}"'
             )
             return True
@@ -277,6 +330,20 @@ class FakeRh850GdbMi:
             self.state = "running"
             self._emit(f"{tok}^running")
             self._emit(f'*running,thread-id="{self.active_thread}"')
+            temp_id = next(
+                (bid for bid, b in self.bkpts.items() if b.get("enabled") == "y" and b.get("temporary") == "y"),
+                None,
+            )
+            if temp_id is not None:
+                bp = self.bkpts.pop(temp_id)
+                pc = self._symbols.get(bp["func"], self.regs[self.active_thread]["pc"])
+                self.regs[self.active_thread]["pc"] = pc
+                self.state = "halted"
+                self._emit(
+                    f'*stopped,reason="breakpoint-hit",disp="del",bkptno="{bp["number"]}",'
+                    f'thread-id="{self.active_thread}",'
+                    f'frame={{addr="0x{pc:08x}",func="{bp["func"]}",file="main.c",line="12"}}'
+                )
             return True
 
         if cmd.startswith("-exec-interrupt"):
@@ -303,8 +370,16 @@ class FakeRh850GdbMi:
         if cmd.startswith("-break-insert"):
             bp_id = self.next_bp
             self.next_bp += 1
-            loc = cmd.split()[-1]
-            self.bkpts[bp_id] = {"number": str(bp_id), "type": "hw breakpoint" if "-h" in cmd else "breakpoint", "enabled": "y", "addr": "0x00000220", "func": loc}
+            tokens = cmd.split()
+            loc = tokens[-1]
+            self.bkpts[bp_id] = {
+                "number": str(bp_id),
+                "type": "hw breakpoint" if "-h" in tokens else "breakpoint",
+                "enabled": "y",
+                "temporary": "y" if "-t" in tokens else "n",
+                "addr": "0x00000220",
+                "func": loc,
+            }
             b = self.bkpts[bp_id]
             self._emit(f'{tok}^done,bkpt={{number="{b["number"]}",type="{b["type"]}",enabled="{b["enabled"]}",addr="{b["addr"]}",func="{b["func"]}"}}')
             return True
@@ -375,11 +450,21 @@ class FakeRh850GdbMi:
             return True
 
         if cmd.startswith("-stack-list-arguments"):
-            self._emit(f'{tok}^done,stack-args=[frame={{level="0",args=[{{name="argc",value="1"}}]}}]')
+            parts = cmd.split()
+            lvl = self.frame_level
+            num_args = [p for p in parts[1:] if p.isdigit()]
+            if num_args:
+                lvl = int(num_args[0])
+            if lvl == 0:
+                args_str = '{name="argc",value="1"}'
+            else:
+                args_str = '{name="caller_arg",value="99"}'
+            self._emit(f'{tok}^done,stack-args=[frame={{level="{lvl}",args=[{args_str}]}}]')
             return True
 
         if cmd.startswith("-data-list-register-names"):
-            names = ",".join(f'"{n}"' for n in RH850_REGS)
+            reg_names = [n.upper() for n in RH850_REGS] if self.uppercase_regs else RH850_REGS
+            names = ",".join(f'"{n}"' for n in reg_names)
             self._emit(f"{tok}^done,register-names=[{names}]")
             return True
 
@@ -547,7 +632,13 @@ class FakeRh850GdbMi:
 def run_fake_gdb_mi(argv: list[str]) -> int:
     _ = argv
     fault_pe1 = os.environ.get("MOCK_FAULT_PE1", "1") == "1"
-    engine = FakeRh850GdbMi(fault_on_pe1=fault_pe1)
+    uppercase_regs = os.environ.get("MOCK_UPPERCASE_REGS", "0") == "1"
+    no_initial_stop = os.environ.get("MOCK_NO_INITIAL_STOP", "0") == "1"
+    engine = FakeRh850GdbMi(
+        fault_on_pe1=fault_pe1,
+        uppercase_regs=uppercase_regs,
+        no_initial_stop=no_initial_stop,
+    )
     for line in sys.stdin:
         if not engine.handle_line(line):
             break

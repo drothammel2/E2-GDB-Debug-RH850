@@ -50,7 +50,7 @@ class EnvironmentReport(BaseModel):
 
 def _safe_glob(pattern: str) -> list[str]:
     try:
-        return sorted(glob.glob(pattern, recursive=False))
+        return sorted(glob.glob(pattern, recursive=("**" in pattern)))
     except OSError:
         return []
 
@@ -95,6 +95,29 @@ def _unique_dirs(paths: list[str | None]) -> list[str]:
     return result
 
 
+def resolve_executable(
+    configured: str | None,
+    discovered: str | None,
+    candidates: list[str] | None = None,
+) -> str | None:
+    """Resolve a configured executable path or bare name (e.g. 'v850-elf-gdb') against PATH and discovered candidates."""
+    if configured:
+        try:
+            if Path(configured).is_file():
+                return configured
+        except OSError:
+            pass
+        if shutil.which(configured) is not None:
+            return configured
+        cfg_stem = Path(configured).stem.lower()
+        for cand in candidates or []:
+            if Path(cand).stem.lower() == cfg_stem:
+                return cand
+    if discovered:
+        return discovered
+    return configured
+
+
 def _renesas_search_roots() -> list[str]:
     """Return likely Renesas installation root directories on Windows or Linux."""
     roots: list[str] = []
@@ -105,6 +128,7 @@ def _renesas_search_roots() -> list[str]:
 
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
+        app_data = os.environ.get("APPDATA", "")
         pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
         roots.extend(_safe_glob(r"C:\Renesas\e2_studio*"))
@@ -116,8 +140,15 @@ def _renesas_search_roots() -> list[str]:
         if local_app:
             roots.extend(_safe_glob(os.path.join(local_app, "Renesas", "*")))
             roots.extend(_safe_glob(os.path.join(local_app, "Renesas", "*", "*")))
+            roots.extend(_safe_glob(os.path.join(local_app, "Programs", "Renesas", "*")))
+            roots.extend(_safe_glob(os.path.join(local_app, "Programs", "Renesas", "*", "*")))
+        if app_data:
+            roots.extend(_safe_glob(os.path.join(app_data, "Renesas", "*")))
+            roots.extend(_safe_glob(os.path.join(app_data, "Renesas", "*", "*")))
         roots.extend(_safe_glob(os.path.join(home, ".vscode", "extensions", "renesas*")))
         roots.extend(_safe_glob(os.path.join(pf86, "Renesas Electronics", "CS+", "CC", "CC-RH", "*")))
+        roots.extend(_safe_glob(os.path.join(pf86, "Renesas Electronics", "CC-RH", "*")))
+        roots.extend(_safe_glob(os.path.join(pf, "Renesas Electronics", "CC-RH", "*")))
         roots.extend(_safe_glob(os.path.join(pf, "Renesas*", "*")))
     else:
         roots.extend(_safe_glob("/opt/renesas*"))
@@ -223,8 +254,12 @@ def discover_renesas_environment(project_dir: str | None = None) -> EnvironmentR
             [
                 "DebugComp/RH850/e2-server-gdb.exe",
                 "DebugComp/RH850/e2-server-gdb",
+                "DebugComp/RH850/RH850/e2-server-gdb.exe",
+                "DebugComp/RH850/RH850/e2-server-gdb",
                 "*/DebugComp/RH850/e2-server-gdb.exe",
                 "*/DebugComp/RH850/e2-server-gdb",
+                "*/DebugComp/RH850/RH850/e2-server-gdb.exe",
+                "*/DebugComp/RH850/RH850/e2-server-gdb",
                 "e2-server-gdb.exe",
                 "e2-server-gdb",
             ],
@@ -235,7 +270,9 @@ def discover_renesas_environment(project_dir: str | None = None) -> EnvironmentR
     # RH850 GDB client
     gdb_names = [
         "rh850-elf-gdb",
+        "rh850-elf-gdb-py",
         "v850-elf-gdb",
+        "v850-elf-gdb-py",
         "renesas-rh850-gdb",
     ]
     gdb_candidates: list[str | None] = [env_vars["RH850_GDB"]]
@@ -249,12 +286,16 @@ def discover_renesas_environment(project_dir: str | None = None) -> EnvironmentR
             [
                 "DebugComp/RH850/rh850-elf-gdb*",
                 "DebugComp/RH850/v850-elf-gdb*",
+                "DebugComp/RH850/RH850/*gdb*",
                 "DebugComp/RH850/gdb.exe",
                 "DebugComp/RH850/gdb",
                 "DebugComp/RH850/GDB/bin/*gdb*",
+                "DebugComp/RH850/gdb*/bin/*gdb*",
                 "toolchains/*/bin/*rh850*gdb*",
                 "toolchains/*/bin/*v850*gdb*",
                 "*/DebugComp/RH850/*gdb*",
+                "eclipse/plugins/com.renesas.*/**/v850-elf-gdb*",
+                "eclipse/plugins/com.renesas.*/**/rh850-elf-gdb*",
             ],
         )
     )
@@ -341,8 +382,12 @@ def discover_renesas_environment(project_dir: str | None = None) -> EnvironmentR
         [
             "DebugComp/RH850/IoFiles",
             "*/DebugComp/RH850/IoFiles",
+            "DebugComp/RH850/RH850/IoFiles",
+            "*/DebugComp/RH850/RH850/IoFiles",
             "DebugComp/RH850/SVD",
             "*/DebugComp/RH850/SVD",
+            "internal/projectgen/rh850_fsp/**/.iofiles",
+            "internal/projectgen/rh850_fsp",
         ],
     )
     reg_samples: list[str] = []

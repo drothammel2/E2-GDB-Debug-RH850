@@ -13,7 +13,7 @@ class CoreConfig(BaseModel):
     """Configuration for a single RH850 core (e.g. PE0, PE1, SINGLE_CORE)."""
 
     name: str = Field(..., description="Core name, e.g. 'PE0', 'PE1', 'SINGLE_CORE'")
-    state: Literal["enable", "disable", "freerunning"] = "enable"
+    state: Literal["enable", "enabled", "disable", "disabled", "freerunning"] = "enabled"
     core_id: int = Field(256, description="Renesas GDB server core thread/index ID (e.g. 256, 257)")
     gdb_target: str = Field(
         "main",
@@ -23,6 +23,18 @@ class CoreConfig(BaseModel):
         None, description="Optional core-specific ELF/.x binary path for multi-project setups"
     )
     reset_vector: str | None = Field(None, description="Optional reset vector hex address")
+
+    @property
+    def is_enabled(self) -> bool:
+        return self.state in ("enable", "enabled")
+
+    @property
+    def cli_state(self) -> str:
+        if self.is_enabled:
+            return "enabled"
+        if self.state in ("disable", "disabled"):
+            return "disabled"
+        return "freerunning"
 
 
 class E2ServerConfig(BaseModel):
@@ -107,6 +119,14 @@ class E2ServerConfig(BaseModel):
     eram_address: str | None = Field(None, description="-uEramAddress=")
 
     # Server behavior / misc
+    endian: Literal["little", "big"] = Field("little", description="-n 0 (little) or 1 (big)")
+    listen_flag: bool = Field(
+        True, description="Include Renesas -l flag before -uCore= options"
+    )
+    probe_tcp: bool = Field(
+        False,
+        description="Opt-in TCP connect probe (keep False for real e2-server-gdb, which exits on client disconnect)",
+    )
     gdb_version: str | None = Field(None, description="--gdbVersion=")
     english: bool = Field(True, description="--english")
     raw_server_args: list[str] = Field(
@@ -183,3 +203,44 @@ def save_project_config(config: ProjectConfig, path: str | Path) -> Path:
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(config.model_dump_json(indent=2), encoding="utf-8")
     return cfg_path
+
+
+def _u2a_preset(name: str, device: str, num_cores: int) -> ProjectConfig:
+    cores = [
+        CoreConfig(name=f"PE{i}", state="enabled", core_id=256 + i, gdb_target="main")
+        for i in range(num_cores)
+    ]
+    return ProjectConfig(
+        name=name,
+        e2=E2ServerConfig(
+            emulator="E2",
+            device=device,
+            main_clock_mhz=20.0,
+            lpd_type=4,
+            lpd_freq_khz="Default",
+            power_target=False,
+            supply_voltage="3.3V",
+            security_id="FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            ptimer_clock_mhz=20.0,
+            cores=cores,
+            sync_mode="async",
+            first_gdb="main",
+        ),
+    )
+
+
+STARTER_KIT_PRESETS: dict[str, ProjectConfig] = {
+    "u2a16": _u2a_preset("Y-ASK-RH850U2A16", "R7F702300", 4),
+    "u2a16-single": _u2a_preset("Y-ASK-RH850U2A16-SingleCore", "R7F702300", 1),
+    "u2a8": _u2a_preset("Y-ASK-RH850U2A8", "R7F702301", 2),
+    "u2a6": _u2a_preset("Y-ASK-RH850U2A6", "R7F702302", 2),
+}
+
+
+def get_starter_kit_preset(name: str) -> ProjectConfig:
+    """Return a deep copy of a built-in RH850/U2A Starter Kit ProjectConfig preset."""
+    key = name.strip().lower()
+    if key not in STARTER_KIT_PRESETS:
+        valid = ", ".join(STARTER_KIT_PRESETS.keys())
+        raise ValueError(f"Unknown starter kit preset '{name}'. Valid presets: {valid}")
+    return STARTER_KIT_PRESETS[key].model_copy(deep=True)
