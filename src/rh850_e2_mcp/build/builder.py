@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -200,6 +201,42 @@ def _detect_build_system(project_dir: Path, cfg: BuildConfig) -> str:
     )
 
 
+def _read_eclipse_project_name(project_dir: Path) -> str | None:
+    proj_file = project_dir / ".project"
+    if not proj_file.is_file():
+        return None
+    try:
+        root = ET.parse(proj_file).getroot()
+        for child in root:
+            tag = child.tag.split("}", 1)[1] if "}" in child.tag else child.tag
+            if tag == "name" and child.text and child.text.strip():
+                return child.text.strip()
+    except (ET.ParseError, OSError):
+        return None
+    return None
+
+
+def _read_eclipse_build_config(project_dir: Path) -> str | None:
+    cproj_file = project_dir / ".cproject"
+    if not cproj_file.is_file():
+        return None
+    try:
+        root = ET.parse(cproj_file).getroot()
+        names: list[str] = []
+        for elem in root.iter():
+            tag = elem.tag.split("}", 1)[1] if "}" in elem.tag else elem.tag
+            if tag == "configuration":
+                name = (elem.attrib.get("name") or "").strip()
+                if name and name not in names:
+                    names.append(name)
+        for preferred in ("HardwareDebug", "Debug"):
+            if preferred in names:
+                return preferred
+        return names[0] if names else None
+    except (ET.ParseError, OSError):
+        return None
+
+
 def build_rh850_project(
     config: BuildConfig,
     *,
@@ -248,8 +285,8 @@ def build_rh850_project(
         if not e2c:
             raise BuildError("e2studioc executable not found. Set e2studioc_path or RH850_E2_STUDIO_PATH.")
         workspace = config.workspace_dir or str(project_dir.parent)
-        proj_name = config.project_name or project_dir.name
-        build_cfg = target or config.preset_or_config or "HardwareDebug"
+        proj_name = config.project_name or _read_eclipse_project_name(project_dir) or project_dir.name
+        build_cfg = target or config.preset_or_config or _read_eclipse_build_config(project_dir) or "HardwareDebug"
         flag = "-cleanBuild" if clean else "-build"
         cmd = [
             e2c,

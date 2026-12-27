@@ -29,13 +29,13 @@
     "cores": [
       {
         "name": "PE0",
-        "state": "enable",
+        "state": "enabled",
         "core_id": 256,
         "gdb_target": "main"
       },
       {
         "name": "PE1",
-        "state": "enable",
+        "state": "enabled",
         "core_id": 257,
         "gdb_target": "main"
       }

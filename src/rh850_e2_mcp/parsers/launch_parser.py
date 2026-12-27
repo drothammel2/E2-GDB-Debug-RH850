@@ -142,30 +142,39 @@ def _parse_bool_flag(val: str) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_core_spec(spec: str) -> CoreConfig:
-    """Parse -uCore value such as 'PE0|enable|256|main' or 'PE1|enabled|257|61235'."""
+def _parse_core_spec(spec: str, default_core_id: int = 256) -> CoreConfig:
+    """Parse -uCore / coreSettings value such as 'PE0|enabled|256|main' or 'PE1|disabled'."""
     parts = spec.split("|")
     name = parts[0].strip() if len(parts) > 0 and parts[0].strip() else "SINGLE_CORE"
-    raw_state = parts[1].strip().lower() if len(parts) > 1 else "enable"
+    raw_state = parts[1].strip().lower() if len(parts) > 1 else "enabled"
     if raw_state in ("enabled", "enable"):
-        state = "enable"
+        state = "enabled"
     elif raw_state in ("disabled", "disable"):
-        state = "disable"
+        state = "disabled"
     elif raw_state in ("freerunning", "free_running", "free running"):
         state = "freerunning"
     else:
-        state = "enable"
-    core_id = 256
-    if len(parts) > 2:
+        state = "enabled"
+    core_id = default_core_id
+    if len(parts) > 2 and parts[2].strip():
         try:
             core_id = int(parts[2].strip())
         except ValueError:
-            core_id = 256
+            core_id = default_core_id
+    else:
+        m_idx = re.search(r"(\d+)$", name)
+        if m_idx:
+            core_id = 256 + int(m_idx.group(1))
     gdb_target = parts[3].strip() if len(parts) > 3 and parts[3].strip() else "main"
     return CoreConfig(name=name, state=state, core_id=core_id, gdb_target=gdb_target)
 
 
-def _apply_server_tokens(cfg: E2ServerConfig, tokens: list[str]) -> None:
+def _apply_server_tokens(
+    cfg: E2ServerConfig,
+    tokens: list[str],
+    *,
+    collect_extra: bool = True,
+) -> None:
     """Populate typed E2ServerConfig fields from tokenized server arguments."""
     i = 0
     n = len(tokens)
@@ -174,6 +183,7 @@ def _apply_server_tokens(cfg: E2ServerConfig, tokens: list[str]) -> None:
         # Handle "-flag= value" (separate value token) or "-flag=value" or "-flag value"
         key: str
         val: str | None = None
+        consumed_next = False
         if "=" in tok and tok.startswith("-"):
             k, v = tok.split("=", 1)
             key = k
@@ -181,6 +191,7 @@ def _apply_server_tokens(cfg: E2ServerConfig, tokens: list[str]) -> None:
                 val = v
             elif i + 1 < n and not tokens[i + 1].startswith("-"):
                 val = tokens[i + 1]
+                consumed_next = True
                 i += 1
             else:
                 val = ""
@@ -188,10 +199,12 @@ def _apply_server_tokens(cfg: E2ServerConfig, tokens: list[str]) -> None:
             key = tok
             if i + 1 < n:
                 val = tokens[i + 1]
+                consumed_next = True
                 i += 1
         elif tok.startswith("--") and i + 1 < n and tok in ("--gdbVersion",):
             key = tok
             val = tokens[i + 1]
+            consumed_next = True
             i += 1
         else:
             key = tok
@@ -208,6 +221,8 @@ def _apply_server_tokens(cfg: E2ServerConfig, tokens: list[str]) -> None:
                 pass
         elif klow == "-sn" and val is not None:
             cfg.serial_number = val
+        elif klow == "-n" and val is not None:
+            cfg.endian = "big" if val.strip() == "1" else "little"
         elif klow == "-w" and val is not None:
             cfg.power_target = _parse_bool_flag(val)
         elif klow == "-usupplyvoltage" and val is not None:
@@ -325,8 +340,15 @@ def _apply_server_tokens(cfg: E2ServerConfig, tokens: list[str]) -> None:
             cfg.gdb_version = val
         elif klow == "--english":
             cfg.english = True
-        elif tok not in ("-l",):
-            cfg.extra_server_args.append(tok if val is None else f"{key}={val}" if "=" in tok else tok)
+        elif klow == "-l":
+            cfg.listen_flag = True
+        elif collect_extra:
+            if consumed_next and val is not None:
+                cfg.extra_server_args.extend([tok, val])
+            elif val is not None and "=" in tok:
+                cfg.extra_server_args.append(f"{key}={val}")
+            else:
+                cfg.extra_server_args.append(tok)
         i += 1
 
 
@@ -344,9 +366,9 @@ def parse_raw_server_options(raw_cmd: str) -> E2ServerConfig:
     else:
         arg_tokens = tokens
 
-    # Preserve verbatim args as well (normalized pairs stay intact)
+    # Preserve verbatim args as well (normalized pairs stay intact without duplicating into extra_server_args)
     cfg.raw_server_args = list(arg_tokens)
-    _apply_server_tokens(cfg, arg_tokens)
+    _apply_server_tokens(cfg, arg_tokens, collect_extra=False)
     return cfg
 
 
@@ -359,6 +381,12 @@ def _flatten_server_params(params: dict[str, Any] | list[Any]) -> list[str]:
                 for item in v:
                     tokens.append(key)
                     tokens.append(str(item))
+            elif isinstance(v, bool):
+                if key.endswith("=") or key == "-w":
+                    tokens.append(key)
+                    tokens.append("1" if v else "0")
+                elif v:
+                    tokens.append(key)
             elif v is None or v == "":
                 tokens.append(key)
             else:
@@ -417,15 +445,29 @@ def parse_vscode_launch_json(
             for c_entry in target["cores"]:
                 if isinstance(c_entry, dict):
                     c_elf = c_entry.get("program") or c_entry.get("elf")
+                    raw_cstate = str(c_entry.get("state", "enabled")).lower()
+                    if raw_cstate in ("enable", "enabled"):
+                        c_state = "enabled"
+                    elif raw_cstate in ("disable", "disabled"):
+                        c_state = "disabled"
+                    else:
+                        c_state = "freerunning"
                     e2.cores.append(
                         CoreConfig(
                             name=str(c_entry.get("name", "PE0")),
-                            state=str(c_entry.get("state", "enable")),
+                            state=c_state,
                             core_id=int(c_entry.get("coreId", 256)),
                             gdb_target=str(c_entry.get("gdbPort", c_entry.get("gdbTarget", "main"))),
                             elf_path=_expand_vars(str(c_elf), ws) if c_elf else None,
                         )
                     )
+
+        disabled_cores = target.get("disabledCores")
+        if isinstance(disabled_cores, list) and disabled_cores:
+            disabled_low = {str(dc).strip().lower() for dc in disabled_cores}
+            for c in e2.cores:
+                if c.name.lower() in disabled_low:
+                    c.state = "disabled"
 
         gdb_args = entry.get("gdbArguments")
         if isinstance(gdb_args, list):
@@ -494,115 +536,276 @@ def parse_e2studio_launch_xml(
 
     ws = workspace_dir or str(lp.parent)
 
-    def _find_str(*patterns: str) -> str | None:
+    def _find_str(*patterns: str, skip_e1: bool = False) -> str | None:
         for pat in patterns:
             if pat in str_attrs and str_attrs[pat]:
                 return str_attrs[pat]
         for pat in patterns:
             pl = pat.lower()
             for k, v in str_attrs.items():
+                if skip_e1 and "e1rh850." in k.lower():
+                    continue
                 if pl in k.lower() and v:
                     return v
         return None
 
-    def _find_bool(*patterns: str) -> bool | None:
+    def _find_bool(*patterns: str, skip_e1: bool = False) -> bool | None:
         for pat in patterns:
             if pat in bool_attrs:
                 return bool_attrs[pat]
         for pat in patterns:
             pl = pat.lower()
             for k, v in bool_attrs.items():
+                if skip_e1 and "e1rh850." in k.lower():
+                    continue
+                if pl in k.lower():
+                    return v
+        return None
+
+    def _find_int(*patterns: str, skip_e1: bool = False) -> int | None:
+        for pat in patterns:
+            if pat in int_attrs:
+                return int_attrs[pat]
+        for pat in patterns:
+            pl = pat.lower()
+            for k, v in int_attrs.items():
+                if skip_e1 and "e1rh850." in k.lower():
+                    continue
                 if pl in k.lower():
                     return v
         return None
 
     e2 = E2ServerConfig()
 
-    device = _find_str(
-        "com.renesas.cdt.core.targetDevice",
+    # 1. Parse serverParam / additionalServerArgs / legacy serverArgs FIRST so explicit CLI args win
+    server_flags: set[str] = set()
+    for arg_key in (
+        "com.renesas.cdt.core.serverParam",
+        "com.renesas.cdt.core.additionalServerArgs",
+    ):
+        raw_val = str_attrs.get(arg_key, "")
+        if raw_val.strip():
+            tokens = _tokenize_windows_aware(raw_val)
+            server_flags.update(t.split("=", 1)[0].lower() for t in tokens if t.startswith("-"))
+            _apply_server_tokens(e2, tokens, collect_extra=True)
+
+    legacy_extra = _find_str("gdbServerArgs", "additionalGdbServerArgs", "serverArgs")
+    if legacy_extra and legacy_extra != str_attrs.get("com.renesas.cdt.core.additionalServerArgs"):
+        tokens = _tokenize_windows_aware(legacy_extra)
+        server_flags.update(t.split("=", 1)[0].lower() for t in tokens if t.startswith("-"))
+        _apply_server_tokens(e2, tokens, collect_extra=True)
+
+    # 2. Identify emulator (check E2LITE, IE850A, E2 before E1)
+    hw_candidates = [
+        str_attrs.get("com.renesas.cdt.core.jtagDeviceId", ""),
+        str_attrs.get("com.renesas.cdt.core.jtagDevice", ""),
+        _find_str(
+            "com.renesas.hardwaredebug.rh850.debugger",
+            "com.renesas.cdt.debug.hardware",
+            "hardwaredebug.e2",
+            "debuggerType",
+        )
+        or "",
+    ]
+    if "-g" not in server_flags:
+        for hw in hw_candidates:
+            if not hw:
+                continue
+            hw_up = hw.upper()
+            if "E2LITE" in hw_up or "E2 LITE" in hw_up:
+                e2.emulator = "E2LITE"
+                break
+            if "IE850A" in hw_up:
+                e2.emulator = "IE850A"
+                break
+            if "E2" in hw_up:
+                e2.emulator = "E2"
+                break
+            if "E1" in hw_up:
+                e2.emulator = "E1"
+                break
+
+    skip_e1 = e2.emulator != "E1"
+    prefix = (
+        "com.renesas.hardwaredebug.e1rh850."
+        if e2.emulator == "E1"
+        else "com.renesas.hardwaredebug.rh850.e2."
+    )
+
+    # 3. Fill structured fields not already supplied by serverParam
+    device = str_attrs.get("com.renesas.cdt.core.targetDevice") or _find_str(
         "com.renesas.hardwaredebug.rh850.device",
         "targetDevice",
+        skip_e1=skip_e1,
     )
-    if device:
+    if device and ("-t" not in server_flags or not e2.device):
         e2.device = device
 
-    hw = _find_str(
-        "com.renesas.hardwaredebug.rh850.debugger",
-        "com.renesas.cdt.debug.hardware",
-        "hardwaredebug.e2",
-        "debuggerType",
-    )
-    if hw:
-        hw_up = hw.upper()
-        if "E2LITE" in hw_up or "E2 LITE" in hw_up:
-            e2.emulator = "E2LITE"
-        elif "IE850A" in hw_up:
-            e2.emulator = "IE850A"
-        elif "E1" in hw_up:
-            e2.emulator = "E1"
-        elif "E2" in hw_up:
-            e2.emulator = "E2"
+    ip_addr = str_attrs.get("com.renesas.cdt.core.ipAddress", "").strip()
+    if ip_addr:
+        e2.host = "127.0.0.1" if ip_addr.lower() == "localhost" else ip_addr
 
-    m_freq = _find_str("mainClockFreq", "mFreq", "clock.main")
-    if m_freq:
-        try:
-            e2.main_clock_mhz = float(m_freq)
-        except ValueError:
-            pass
+    if bool_attrs.get("com.renesas.cdt.core.startServer") is False:
+        e2.attach_existing_server = True
+        if "-p" not in server_flags and "com.renesas.cdt.core.portNumber" in int_attrs:
+            e2.port = int_attrs["com.renesas.cdt.core.portNumber"]
 
-    lpd_type_str = _find_str("lpdType", "communication.type", "connectionType")
-    if lpd_type_str:
-        lt_low = lpd_type_str.lower()
-        if "jtag" in lt_low or lt_low == "15":
-            e2.lpd_type = 15
-        elif "1pin" in lt_low or "1-pin" in lt_low or lt_low == "0":
-            e2.lpd_type = 0
-        elif "4pin" in lt_low or "4-pin" in lt_low or lt_low == "4":
-            e2.lpd_type = 4
+    if (
+        "-uconnectiontimeout" not in server_flags
+        and "com.renesas.cdt.core.connectionTimeout" in int_attrs
+    ):
+        e2.connection_timeout = int_attrs["com.renesas.cdt.core.connectionTimeout"]
 
-    power = _find_bool("powerTarget", "supplyPower", "power.enable")
-    if power is not None:
-        e2.power_target = power
+    if "org.eclipse.cdt.dsf.gdb.NON_STOP" in bool_attrs:
+        e2.non_stop = bool_attrs["org.eclipse.cdt.dsf.gdb.NON_STOP"]
 
-    voltage = _find_str("supplyVoltage", "power.voltage")
-    if voltage and "5" in voltage:
-        e2.supply_voltage = "5.5V"
+    if "-usyncmode" not in server_flags:
+        sync_mode = str_attrs.get("com.renesas.cdt.launch.dsf.SyncMode", "").strip().lower()
+        if sync_mode in ("sync", "async"):
+            e2.sync_mode = sync_mode
 
-    sec_id = _find_str("securityID", "securityId", "ocdID", "idCode")
-    if sec_id:
-        e2.security_id = sec_id
+    if e2.main_clock_mhz is None:
+        m_freq = str_attrs.get(f"{prefix}mainFreq") or _find_str(
+            "mainClockFreq",
+            "mFreq",
+            "clock.main",
+            skip_e1=skip_e1,
+        )
+        if m_freq:
+            try:
+                e2.main_clock_mhz = float(m_freq)
+            except ValueError:
+                pass
 
-    sn = _find_str("serialNumber", "emulatorSerial")
-    if sn:
-        e2.serial_number = sn
+    if "-ulpdtype" not in server_flags:
+        conn_type = _find_int(f"{prefix}connection_type", skip_e1=skip_e1)
+        if conn_type is not None:
+            e2.lpd_type = conn_type
+        else:
+            lpd_type_str = _find_str(
+                "lpdType",
+                "communication.type",
+                "connectionType",
+                skip_e1=skip_e1,
+            )
+            if lpd_type_str:
+                lt_low = lpd_type_str.lower()
+                if "jtag" in lt_low or lt_low == "15":
+                    e2.lpd_type = 15
+                elif "1pin" in lt_low or "1-pin" in lt_low or lt_low == "0":
+                    e2.lpd_type = 0
+                elif "4pin" in lt_low or "4-pin" in lt_low or lt_low == "4":
+                    e2.lpd_type = 4
 
-    reset_reload = _find_bool("resetOnReload", "resetAfterDownload")
-    if reset_reload is not None:
-        e2.reset_on_reload = reset_reload
+    if "-w" not in server_flags:
+        pwr_keys = [f"{prefix}e2_pwr", "com.renesas.hardwaredebug.e2rh850.e2_pwr"]
+        if e2.emulator == "E1":
+            pwr_keys.append(f"{prefix}e1_pwr")
+        pwr_keys.extend(["powerTarget", "supplyPower", "power.enable"])
+        power = _find_bool(*pwr_keys, skip_e1=skip_e1)
+        if power is not None:
+            e2.power_target = power
 
-    stop_peri = _find_bool("stopPeriEmu", "stopPeripheral")
-    if stop_peri is not None:
-        e2.stop_peri_emu = stop_peri
+    if "-usupplyvoltage" not in server_flags:
+        voltage = _find_str(
+            f"{prefix}supply_voltage",
+            "com.renesas.hardwaredebug.e2rh850.supply_voltage",
+            "supplyVoltage",
+            "power.voltage",
+            skip_e1=skip_e1,
+        )
+        if voltage and (voltage.strip() == "1" or "5" in voltage):
+            e2.supply_voltage = "5.5V"
+        elif voltage and voltage.strip() in ("0", "3.3", "3.3V"):
+            e2.supply_voltage = "3.3V"
 
-    # Multi-core attributes if present
-    core_list = list_attrs.get("com.renesas.hardwaredebug.rh850.cores", [])
-    if not core_list:
-        for k, vals in list_attrs.items():
-            if "core" in k.lower() and any("|" in v for v in vals):
-                core_list = vals
-                break
-    for spec in core_list:
-        if "|" in spec:
-            e2.cores.append(_parse_core_spec(spec))
+    if e2.security_id is None:
+        sec_id = _find_str(
+            f"{prefix}security_id",
+            "securityID",
+            "securityId",
+            "idCode",
+            skip_e1=skip_e1,
+        )
+        if sec_id:
+            e2.security_id = sec_id
 
-    # Additional GDB server args
-    extra_args = _find_str("gdbServerArgs", "additionalGdbServerArgs", "serverArgs")
-    if extra_args:
-        tokens = _tokenize_windows_aware(extra_args)
-        _apply_server_tokens(e2, tokens)
+    if e2.ocd_id is None:
+        ocd_id = _find_str(f"{prefix}ocd_id", "ocdID", skip_e1=skip_e1)
+        if ocd_id:
+            e2.ocd_id = ocd_id
 
-    # Program path
-    program = str_attrs.get("org.eclipse.cdt.launch.PROGRAM_NAME", "")
+    if e2.serial_number is None:
+        sn = _find_str(
+            f"{prefix}serial_number",
+            "serialNumber",
+            "emulatorSerial",
+            skip_e1=skip_e1,
+        )
+        if sn:
+            e2.serial_number = sn
+
+    if e2.work_ram_address is None:
+        work_ram = str_attrs.get(f"{prefix}work_ram_start")
+        if work_ram:
+            e2.work_ram_address = work_ram
+
+    if e2.map_mode is None and f"{prefix}map_mode" in int_attrs:
+        e2.map_mode = int_attrs[f"{prefix}map_mode"]
+
+    if "-uresetonreload" not in server_flags:
+        reset_reload = _find_bool(
+            f"{prefix}E2RH850TreeDebugToolSettings.resetAfterReload",
+            "resetOnReload",
+            "resetAfterDownload",
+            skip_e1=skip_e1,
+        )
+        if reset_reload is not None:
+            e2.reset_on_reload = reset_reload
+
+    if "-ustopperiemu" not in server_flags:
+        stop_peri = _find_bool(
+            f"{prefix}stop_peripheral_emulation",
+            "stopPeriEmu",
+            "stopPeripheral",
+            skip_e1=skip_e1,
+        )
+        if stop_peri is not None:
+            e2.stop_peri_emu = stop_peri
+
+    if "-uhotplug" not in server_flags and f"{prefix}hotplug" in bool_attrs:
+        e2.hot_plug = bool_attrs[f"{prefix}hotplug"]
+    if "-uinitialstop" not in server_flags and f"{prefix}initialstop" in bool_attrs:
+        e2.initial_stop = bool_attrs[f"{prefix}initialstop"]
+    if (
+        "-uverifyonwritingmemory" not in server_flags
+        and f"{prefix}verify_on_writing_to_memory" in bool_attrs
+    ):
+        e2.verify_on_write = bool_attrs[f"{prefix}verify_on_writing_to_memory"]
+    if "-udebugcodesram" not in server_flags and f"{prefix}debug_codesram" in bool_attrs:
+        e2.debug_code_sram = bool_attrs[f"{prefix}debug_codesram"]
+
+    # 4. Multi-core attributes (prefer coreSettings / rh850.cores; skip debug_context and trace lists)
+    if not e2.cores:
+        core_list = (
+            list_attrs.get("com.renesas.cdt.launch.dsf.coreSettings")
+            or list_attrs.get("com.renesas.hardwaredebug.rh850.cores")
+            or []
+        )
+        if not core_list:
+            for k, vals in list_attrs.items():
+                kl = k.lower()
+                if "debug_context" in kl or "trace" in kl:
+                    continue
+                if "core" in kl and any("|" in v for v in vals):
+                    core_list = vals
+                    break
+        for idx, spec in enumerate(core_list):
+            if "|" in spec:
+                e2.cores.append(_parse_core_spec(spec, default_core_id=256 + idx))
+
+    # 5. Program / ELF path (with useProjBinaryForImage fallback)
+    program = str_attrs.get("org.eclipse.cdt.launch.PROGRAM_NAME", "").strip()
     elf_path: str | None = None
     if program:
         p = Path(program)
@@ -610,9 +813,25 @@ def parse_e2studio_launch_xml(
             elf_path = str((Path(ws) / program).resolve())
         else:
             elf_path = str(p)
+    elif bool_attrs.get("org.eclipse.cdt.debug.gdbjtag.core.useProjBinaryForImage"):
+        proj_attr = str_attrs.get("org.eclipse.cdt.launch.PROJECT_ATTR", "").strip()
+        if proj_attr:
+            for sub in ("Debug", "HardwareDebug", "Release"):
+                for ext in (".x", ".elf", ".abs"):
+                    cand = Path(ws) / sub / f"{proj_attr}{ext}"
+                    if cand.is_file():
+                        elf_path = str(cand.resolve())
+                        break
+                if elf_path:
+                    break
 
-    # GDB client executable
-    gdb_cmd = _find_str("org.eclipse.cdt.dsf.gdb.DEBUG_NAME", "gdb.path")
+    # 6. GDB client executable
+    gdb_cmd = str_attrs.get("org.eclipse.cdt.dsf.gdb.DEBUG_NAME", "").strip()
+    if not gdb_cmd:
+        gdb_list = list_attrs.get("com.renesas.cdt.core.listGDBExe", [])
+        gdb_cmd = next((g.strip() for g in gdb_list if g.strip()), "")
+    if not gdb_cmd:
+        gdb_cmd = _find_str("gdb.path", skip_e1=skip_e1) or ""
     if gdb_cmd:
         e2.gdb_executable = gdb_cmd
 

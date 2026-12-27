@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import difflib
 import json
 import re
@@ -97,6 +96,42 @@ def _parse_bit_range(text: str) -> tuple[int, int] | None:
     return lsb, msb - lsb + 1
 
 
+def _expand_dim_indices(dim: int, dim_index: str | None) -> list[str]:
+    """Expand SVD <dim> and <dimIndex> (e.g. '0-7', '1-23', 'A-D', '0,2,4') into index strings."""
+    if not dim_index or not dim_index.strip():
+        return [str(i) for i in range(dim)]
+    indices: list[str] = []
+    for part in dim_index.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        m_num = re.match(r"^(\d+)\s*-\s*(\d+)$", tok)
+        if m_num:
+            start, end = int(m_num.group(1)), int(m_num.group(2))
+            step = 1 if end >= start else -1
+            indices.extend(str(i) for i in range(start, end + step, step))
+            continue
+        m_alpha = re.match(r"^([A-Za-z])\s*-\s*([A-Za-z])$", tok)
+        if m_alpha:
+            start_c, end_c = ord(m_alpha.group(1)), ord(m_alpha.group(2))
+            step = 1 if end_c >= start_c else -1
+            indices.extend(chr(c) for c in range(start_c, end_c + step, step))
+            continue
+        indices.append(tok)
+    if len(indices) < dim:
+        indices.extend(str(i) for i in range(len(indices), dim))
+    return indices[:dim]
+
+
+def _format_dim_name(template: str, idx: str) -> str:
+    """Format an SVD dim name template replacing '[%s]' or '%s' with idx."""
+    if "[%s]" in template:
+        return template.replace("[%s]", f"[{idx}]")
+    if "%s" in template:
+        return template.replace("%s", idx)
+    return f"{template}{idx}"
+
+
 class RegisterDatabase:
     """In-memory database of RH850 peripherals, registers, and bitfields."""
 
@@ -145,6 +180,120 @@ class RegisterDatabase:
             "total_registers": total_regs,
         }
 
+    def _add_svd_register(
+        self,
+        r_elem: ET.Element,
+        regs: dict[str, RegisterDef],
+        periph_name: str,
+        base_addr: int,
+        p_size: int,
+        p_access: str,
+        cluster_offset: int = 0,
+        cluster_prefix: str = "",
+    ) -> None:
+        rname_raw = _child_text(r_elem, "name")
+        if not rname_raw:
+            return
+        roffset = _parse_int(_child_text(r_elem, "addressOffset"), 0) or 0
+        rsize = _parse_int(_child_text(r_elem, "size"), p_size) or p_size
+        raccess = _child_text(r_elem, "access") or p_access
+        rreset = _parse_int(_child_text(r_elem, "resetValue"))
+        rdesc = _child_text(r_elem, "description") or ""
+        fields = self._parse_svd_fields(r_elem, raccess)
+
+        r_derived = r_elem.attrib.get("derivedFrom")
+        if r_derived and r_derived in regs and not fields:
+            fields = regs[r_derived].fields
+
+        dim = _parse_int(_child_text(r_elem, "dim"), 0) or 0
+        if dim > 0:
+            dim_inc = _parse_int(_child_text(r_elem, "dimIncrement"), 0) or 0
+            dim_indices = _expand_dim_indices(dim, _child_text(r_elem, "dimIndex"))
+            for i, idx_str in enumerate(dim_indices):
+                full_name = f"{cluster_prefix}{_format_dim_name(rname_raw, idx_str)}"
+                off = cluster_offset + roffset + i * dim_inc
+                regs[full_name] = RegisterDef(
+                    name=full_name,
+                    peripheral=periph_name,
+                    address=base_addr + off,
+                    offset=off,
+                    size_bits=rsize,
+                    access=raccess,
+                    reset_value=rreset,
+                    description=rdesc,
+                    fields=fields,
+                )
+        else:
+            full_name = f"{cluster_prefix}{rname_raw}"
+            off = cluster_offset + roffset
+            regs[full_name] = RegisterDef(
+                name=full_name,
+                peripheral=periph_name,
+                address=base_addr + off,
+                offset=off,
+                size_bits=rsize,
+                access=raccess,
+                reset_value=rreset,
+                description=rdesc,
+                fields=fields,
+            )
+
+    def _walk_svd_registers(
+        self,
+        container: ET.Element,
+        regs: dict[str, RegisterDef],
+        periph_name: str,
+        base_addr: int,
+        p_size: int,
+        p_access: str,
+        cluster_offset: int = 0,
+        cluster_prefix: str = "",
+    ) -> None:
+        for elem in container:
+            tag = _local_tag(elem.tag).lower()
+            if tag == "register":
+                self._add_svd_register(
+                    elem,
+                    regs,
+                    periph_name,
+                    base_addr,
+                    p_size,
+                    p_access,
+                    cluster_offset=cluster_offset,
+                    cluster_prefix=cluster_prefix,
+                )
+            elif tag == "cluster":
+                cname_raw = _child_text(elem, "name") or ""
+                coff = _parse_int(_child_text(elem, "addressOffset"), 0) or 0
+                c_dim = _parse_int(_child_text(elem, "dim"), 0) or 0
+                if c_dim > 0:
+                    c_inc = _parse_int(_child_text(elem, "dimIncrement"), 0) or 0
+                    c_indices = _expand_dim_indices(c_dim, _child_text(elem, "dimIndex"))
+                    for i, idx_str in enumerate(c_indices):
+                        prefix = f"{cluster_prefix}{_format_dim_name(cname_raw, idx_str)}_" if cname_raw else cluster_prefix
+                        self._walk_svd_registers(
+                            elem,
+                            regs,
+                            periph_name,
+                            base_addr,
+                            p_size,
+                            p_access,
+                            cluster_offset=cluster_offset + coff + i * c_inc,
+                            cluster_prefix=prefix,
+                        )
+                else:
+                    prefix = f"{cluster_prefix}{cname_raw}_" if cname_raw else cluster_prefix
+                    self._walk_svd_registers(
+                        elem,
+                        regs,
+                        periph_name,
+                        base_addr,
+                        p_size,
+                        p_access,
+                        cluster_offset=cluster_offset + coff,
+                        cluster_prefix=prefix,
+                    )
+
     def _load_svd(self, fp: Path) -> None:
         tree = ET.parse(fp)
         root = tree.getroot()
@@ -178,42 +327,14 @@ class RegisterDatabase:
                     if not desc:
                         desc = src.description
                     for rname, rdef in src.registers.items():
-                        cloned = copy.deepcopy(rdef)
-                        cloned.peripheral = name
-                        cloned.address = base_addr + cloned.offset
-                        regs[rname] = cloned
+                        regs[rname] = rdef.model_copy(
+                            update={"peripheral": name, "address": base_addr + rdef.offset}
+                        )
 
-            # Explicit registers override or extend derived registers
             for r_container in p_elem:
-                if _local_tag(r_container.tag).lower() != "registers":
-                    continue
-                for r_elem in r_container:
-                    if _local_tag(r_elem.tag).lower() != "register":
-                        continue
-                    rname = _child_text(r_elem, "name")
-                    if not rname:
-                        continue
-                    roffset = _parse_int(_child_text(r_elem, "addressOffset"), 0) or 0
-                    rsize = _parse_int(_child_text(r_elem, "size"), p_size) or p_size
-                    raccess = _child_text(r_elem, "access") or p_access
-                    rreset = _parse_int(_child_text(r_elem, "resetValue"))
-                    rdesc = _child_text(r_elem, "description") or ""
-                    fields = self._parse_svd_fields(r_elem, raccess)
-
-                    r_derived = r_elem.attrib.get("derivedFrom")
-                    if r_derived and r_derived in regs and not fields:
-                        fields = copy.deepcopy(regs[r_derived].fields)
-
-                    regs[rname] = RegisterDef(
-                        name=rname,
-                        peripheral=name,
-                        address=base_addr + roffset,
-                        offset=roffset,
-                        size_bits=rsize,
-                        access=raccess,
-                        reset_value=rreset,
-                        description=rdesc,
-                        fields=fields,
+                if _local_tag(r_container.tag).lower() == "registers":
+                    self._walk_svd_registers(
+                        r_container, regs, name, base_addr, p_size, p_access
                     )
 
             self.peripherals[name] = PeripheralDef(
@@ -532,6 +653,11 @@ class RegisterDatabase:
         for k, v in self.peripherals.items():
             if k.lower() == low:
                 return v
+        if not low.startswith("r_"):
+            prefixed = f"r_{low}"
+            for k, v in self.peripherals.items():
+                if k.lower() == prefixed:
+                    return v
         return None
 
     def list_peripherals(self, filter_str: str | None = None) -> list[dict[str, Any]]:
@@ -565,6 +691,10 @@ class RegisterDatabase:
         low = register.lower()
         for k, v in p.registers.items():
             if k.lower() == low:
+                return v
+        norm = low.replace("[", "").replace("]", "")
+        for k, v in p.registers.items():
+            if k.lower().replace("[", "").replace("]", "") == norm:
                 return v
         suggestions = difflib.get_close_matches(register, list(p.registers.keys()), n=5)
         hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""

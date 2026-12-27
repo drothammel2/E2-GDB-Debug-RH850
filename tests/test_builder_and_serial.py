@@ -83,6 +83,60 @@ print("Converted OK:", src, "->", dst)
     assert bres.error_count == 0
 
 
+def test_e2studio_build_reads_eclipse_project_and_config(tmp_path: Path):
+    proj_dir = tmp_path / "freertos_timeslicing_ep" / "e2studio"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / ".project").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>freertos_timeslicing_ep</name>
+</projectDescription>
+""",
+        encoding="utf-8",
+    )
+    (proj_dir / ".cproject").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <cconfiguration>
+    <configuration name="Release"/>
+  </cconfiguration>
+  <cconfiguration>
+    <configuration name="Debug"/>
+  </cconfiguration>
+</cproject>
+""",
+        encoding="utf-8",
+    )
+    out_dir = proj_dir / "Debug"
+    out_dir.mkdir()
+    (out_dir / "freertos_timeslicing_ep.x").write_bytes(b"\x7fELF")
+
+    args_log = tmp_path / "e2studioc_args.txt"
+    mock_e2c = tmp_path / "mock_e2studioc"
+    mock_e2c.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+Path({str(args_log)!r}).write_text("\\n".join(sys.argv[1:]), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    mock_e2c.chmod(mock_e2c.stat().st_mode | stat.S_IEXEC)
+
+    bcfg = BuildConfig(
+        project_dir=str(proj_dir),
+        build_system="auto",
+        e2studioc_path=str(mock_e2c),
+    )
+    res = build_rh850_project(bcfg)
+    assert res.success is True
+    assert res.build_system == "e2studio"
+    recorded = args_log.read_text(encoding="utf-8").splitlines()
+    assert "-build" in recorded
+    assert "freertos_timeslicing_ep/Debug" in recorded
+    assert res.artifact_path is not None and res.artifact_path.endswith("freertos_timeslicing_ep.x")
+
+
 class _FakeSerial:
     """In-memory pyserial double for deterministic UART monitor testing."""
 

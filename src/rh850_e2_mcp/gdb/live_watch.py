@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import DebugError, GdbMiError
+from .mi_client import escape_mi_string
 from .mi_parser import normalize_gdb_int
 
 if TYPE_CHECKING:
@@ -140,7 +141,8 @@ class LiveWatchManager:
         # If address not provided, resolve via GDB (or ELF symbol fallback if running)
         if resolved_addr is None:
             try:
-                res = await cs.gdb.send_mi(f"-data-evaluate-expression &({expression})", check=True)
+                addr_expr = escape_mi_string(f"&({expression})")
+                res = await cs.gdb.send_mi(f'-data-evaluate-expression "{addr_expr}"', check=True)
                 resolved_addr = normalize_gdb_int(res.payload.get("value"))
             except GdbMiError:
                 resolved_addr = None
@@ -177,7 +179,8 @@ class LiveWatchManager:
 
         if resolved_size is None:
             try:
-                sz_res = await cs.gdb.send_mi(f"-data-evaluate-expression sizeof({expression})", check=False)
+                sz_expr = escape_mi_string(f"sizeof({expression})")
+                sz_res = await cs.gdb.send_mi(f'-data-evaluate-expression "{sz_expr}"', check=False)
                 if sz_res.ok:
                     parsed_sz = normalize_gdb_int(sz_res.payload.get("value"))
                     if parsed_sz and parsed_sz > 0:

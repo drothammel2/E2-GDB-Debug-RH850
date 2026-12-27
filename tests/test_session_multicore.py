@@ -14,10 +14,11 @@ MOCK_SCRIPT = Path(__file__).parent / "mock_gdb_server.py"
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def _make_wrapper(tmp_path: Path, name: str, mode: str) -> str:
+def _make_wrapper(tmp_path: Path, name: str, mode: str, env_prefix: str = "") -> str:
     p = tmp_path / name
+    prefix = f"{env_prefix} " if env_prefix else ""
     p.write_text(
-        f"#!/bin/sh\nexec '{sys.executable}' '{MOCK_SCRIPT}' {mode} \"$@\"\n",
+        f"#!/bin/sh\nexec env {prefix}'{sys.executable}' '{MOCK_SCRIPT}' {mode} \"$@\"\n",
         encoding="utf-8",
     )
     p.chmod(p.stat().st_mode | stat.S_IEXEC)
@@ -116,6 +117,10 @@ async def test_multicore_shared_port_full_workflow(tmp_path: Path):
         assert blist["count"] == 1
         raw_mon = await session.raw_command("status_check", mode="monitor", core="PE0")
         assert "status_check" in raw_mon["output"]
+
+        # Frame-specific locals/arguments query
+        locs = await session.get_locals(include_args=True, frame=1, core="PE0")
+        assert any(a["name"] == "caller_arg" for a in locs["arguments"])
     finally:
         await session.shutdown()
 
@@ -147,5 +152,88 @@ async def test_multicore_dual_port_dedicated_gdbs(tmp_path: Path):
 
         cores_info = await session.list_cores_and_threads()
         assert len(cores_info["cores"]) == 2
+    finally:
+        await session.shutdown()
+
+
+async def test_uppercase_register_names_case_insensitive(tmp_path: Path):
+    srv_exe = _make_wrapper(tmp_path, "fake-e2-upper", "server")
+    gdb_exe = _make_wrapper(tmp_path, "fake-gdb-upper", "gdb", "MOCK_UPPERCASE_REGS=1")
+    cfg = ProjectConfig(
+        name="U2A_UpperRegs",
+        e2=E2ServerConfig(
+            server_executable=srv_exe,
+            gdb_executable=gdb_exe,
+            device="R7F702300",
+            cores=[
+                CoreConfig(name="PE0", state="enabled", core_id=256, gdb_target="main"),
+                CoreConfig(name="PE1", state="enabled", core_id=257, gdb_target="main"),
+            ],
+        ),
+    )
+    session = DebugSessionManager()
+    try:
+        await session.connect(config=cfg)
+        pe1_fault = await session.analyze_rh850_fault(core="PE1")
+        assert pe1_fault["active_exception_level"] == "EI"
+        assert pe1_fault["active_exception"]["name"] == "MDP"
+        assert pe1_fault["mea"] == "0xDEADBEEF"
+
+        dis = await session.disassemble(count=2, core="PE0")
+        assert len(dis["asm_insns"]) == 2
+
+        wr = await session.write_register("r1", "0x55", core="PE0")
+        assert int(wr["value"], 0) == 0x55
+
+        stk = await session.check_stack_usage(0xFEBF1000, 0x400, core="PE0")
+        assert stk["sp_in_bounds"] is True
+        assert stk["current_sp_r3"] is not None
+    finally:
+        await session.shutdown()
+
+
+async def test_no_initial_stop_sync_autohalt_and_after_seq(tmp_path: Path):
+    srv_exe = _make_wrapper(tmp_path, "fake-e2-nostop", "server")
+    gdb_exe = _make_wrapper(tmp_path, "fake-gdb-nostop", "gdb", "MOCK_NO_INITIAL_STOP=1")
+    dummy_elf = tmp_path / "dummy.x"
+    dummy_elf.write_bytes(b"\x7fELF")
+    cfg = ProjectConfig(
+        name="U2A_NoInitialStop",
+        elf_path=str(dummy_elf),
+        e2=E2ServerConfig(
+            server_executable=srv_exe,
+            gdb_executable=gdb_exe,
+            device="R7F702300",
+            cores=[CoreConfig(name="PE0", state="enabled", core_id=256, gdb_target="main")],
+        ),
+    )
+    session = DebugSessionManager()
+    try:
+        await session.connect(config=cfg)
+        assert session.cores["PE0"].gdb.state == "halted"
+
+        # Flash while halted
+        f1 = await session.flash_program(core="PE0")
+        assert f1["flashed"] == str(dummy_elf)
+
+        # Resume then flash auto-halts
+        await session.resume(core="PE0")
+        assert session.cores["PE0"].gdb.state == "running"
+        f2 = await session.flash_program(core="PE0")
+        assert f2["flashed"] == str(dummy_elf)
+        assert session.cores["PE0"].gdb.state == "halted"
+
+        # Reset halt_at_main, run_to_function, and step all await fresh stop seq
+        rst = await session.reset_target(halt_at_main=True, core="PE0")
+        assert rst["stop"] is not None
+        assert rst["stop"]["reason"] == "breakpoint-hit"
+
+        rtf = await session.run_to_function("main", hardware=True, core="PE0")
+        assert rtf["stop"] is not None
+        assert rtf["stop"]["reason"] == "breakpoint-hit"
+
+        stp = await session.step("over", core="PE0")
+        assert stp["stop"] is not None
+        assert stp["stop"]["reason"] == "end-stepping-range"
     finally:
         await session.shutdown()

@@ -42,11 +42,19 @@ class GdbMiClient:
 
         self.state: str = "disconnected"  # disconnected, connected, halted, running
         self.last_stop_event: dict[str, Any] | None = None
-        self._stop_waiters: list[asyncio.Future[dict[str, Any]]] = []
+        self._stop_seq: int = 0
+        self._thread_stop_seq: dict[str, int] = {}
+        self.thread_states: dict[str, str] = {}
+        self.thread_stop_events: dict[str, dict[str, Any]] = {}
+        self._stop_waiters: list[tuple[str | None, asyncio.Future[dict[str, Any]]]] = []
         self._register_names: list[str] | None = None
         self._register_index_map: dict[str, int] = {}
         self.log_buffer: collections.deque[str] = collections.deque(maxlen=log_capacity)
         self.console_buffer: collections.deque[str] = collections.deque(maxlen=log_capacity)
+
+    @property
+    def stop_seq(self) -> int:
+        return self._stop_seq
 
     @property
     def is_running_process(self) -> bool:
@@ -116,10 +124,33 @@ class GdbMiClient:
             if not fut.done():
                 fut.set_exception(GdbMiError(msg))
         self._pending.clear()
-        for waiter in list(self._stop_waiters):
+        for _tid, waiter in list(self._stop_waiters):
             if not waiter.done():
                 waiter.set_exception(GdbMiError(msg))
         self._stop_waiters.clear()
+
+    def sync_thread_states(self, threads: list[dict[str, Any]]) -> None:
+        """Synchronize tracked thread states from a -thread-info response."""
+        any_halted = False
+        any_running = False
+        for th in threads:
+            if not isinstance(th, dict):
+                continue
+            tid = str(th.get("id", "") or "")
+            raw_state = str(th.get("state", "") or "").lower()
+            if not tid:
+                continue
+            if raw_state in ("stopped", "halted"):
+                self.thread_states[tid] = "halted"
+                any_halted = True
+            elif raw_state == "running":
+                self.thread_states[tid] = "running"
+                any_running = True
+        if self.state == "connected":
+            if any_running:
+                self.state = "running"
+            elif any_halted:
+                self.state = "halted"
 
     def _dispatch_record(self, rec: MiRecord) -> None:
         if rec.record_type == "console":
@@ -147,18 +178,54 @@ class GdbMiClient:
         if rec.record_type == "exec":
             payload = rec.payload if isinstance(rec.payload, dict) else {}
             if rec.message == "stopped":
+                self._stop_seq += 1
                 self.state = "halted"
-                self.last_stop_event = dict(payload)
-                waiters = list(self._stop_waiters)
-                self._stop_waiters.clear()
-                for w in waiters:
-                    if not w.done():
-                        w.set_result(dict(payload))
+                event_copy = dict(payload)
+                self.last_stop_event = event_copy
+                tid = str(payload.get("thread-id", "") or "")
+                stopped_threads = payload.get("stopped-threads")
+                stopped_set: set[str] = set()
+                if stopped_threads == "all":
+                    for known_tid in list(self.thread_states.keys()):
+                        self.thread_states[known_tid] = "halted"
+                        self._thread_stop_seq[known_tid] = self._stop_seq
+                        self.thread_stop_events[known_tid] = dict(event_copy)
+                        stopped_set.add(known_tid)
+                elif isinstance(stopped_threads, list):
+                    for st in stopped_threads:
+                        st_s = str(st)
+                        self.thread_states[st_s] = "halted"
+                        self._thread_stop_seq[st_s] = self._stop_seq
+                        self.thread_stop_events[st_s] = dict(event_copy)
+                        stopped_set.add(st_s)
+                if tid:
+                    self.thread_states[tid] = "halted"
+                    self._thread_stop_seq[tid] = self._stop_seq
+                    self.thread_stop_events[tid] = dict(event_copy)
+                    stopped_set.add(tid)
+
+                remaining: list[tuple[str | None, asyncio.Future[dict[str, Any]]]] = []
+                for w_tid, w in self._stop_waiters:
+                    if w.done():
+                        continue
+                    if w_tid is None or w_tid == tid or stopped_threads == "all" or w_tid in stopped_set:
+                        w.set_result(dict(event_copy))
+                    else:
+                        remaining.append((w_tid, w))
+                self._stop_waiters = remaining
             elif rec.message == "running":
                 self.state = "running"
+                tid = str(payload.get("thread-id", "") or "")
+                if tid == "all":
+                    for known_tid in list(self.thread_states.keys()):
+                        self.thread_states[known_tid] = "running"
+                elif tid:
+                    self.thread_states[tid] = "running"
             return
 
         if rec.record_type == "result" and rec.token is not None:
+            if rec.message == "running":
+                self.state = "running"
             entry = self._pending.pop(rec.token, None)
             if entry is not None:
                 _cmd, fut, res = entry
@@ -216,50 +283,84 @@ class GdbMiClient:
             return f"ERROR: {res.error_message}"
         return "\n".join(parts)
 
-    async def wait_for_stop(self, timeout: float = 10.0) -> dict[str, Any]:
-        """Return immediately if halted, otherwise await the next *stopped event."""
-        if self.state == "halted" and self.last_stop_event is not None:
-            return dict(self.last_stop_event)
+    async def wait_for_stop(
+        self,
+        timeout: float = 10.0,
+        *,
+        after_seq: int | None = None,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Wait for a stop event (returning immediately if already halted when after_seq is None)."""
+        if after_seq is not None:
+            if thread_id is not None:
+                if self._thread_stop_seq.get(thread_id, 0) > after_seq and thread_id in self.thread_stop_events:
+                    return dict(self.thread_stop_events[thread_id])
+            elif self._stop_seq > after_seq and self.last_stop_event is not None:
+                return dict(self.last_stop_event)
+        elif self.state == "halted" and self.last_stop_event is not None:
+            if thread_id is None:
+                return dict(self.last_stop_event)
+            if thread_id in self.thread_stop_events:
+                return dict(self.thread_stop_events[thread_id])
+
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._stop_waiters.append(fut)
+        entry = (thread_id, fut)
+        self._stop_waiters.append(entry)
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError as exc:
-            if fut in self._stop_waiters:
-                self._stop_waiters.remove(fut)
+            if entry in self._stop_waiters:
+                self._stop_waiters.remove(entry)
             raise GdbMiError(f"Timed out waiting {timeout}s for target to stop.") from exc
 
-    async def interrupt(self, timeout: float = 5.0) -> dict[str, Any]:
+    async def interrupt(
+        self,
+        timeout: float = 5.0,
+        *,
+        thread_id: str | None = None,
+        all_threads: bool = False,
+    ) -> dict[str, Any]:
         """Halt the target via -exec-interrupt, falling back to OS signal if needed."""
-        if self.state == "halted" and self.last_stop_event is not None:
-            return dict(self.last_stop_event)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._stop_waiters.append(fut)
-        try:
-            res = await self.send_mi("-exec-interrupt", timeout=timeout, check=False)
-            if not res.ok and self._proc and self._proc.returncode is None:
+        if not all_threads:
+            if thread_id is None and self.state == "halted" and self.last_stop_event is not None:
+                return dict(self.last_stop_event)
+            if thread_id is not None and self.thread_states.get(thread_id) == "halted" and thread_id in self.thread_stop_events:
+                return dict(self.thread_stop_events[thread_id])
+
+        seq = self._stop_seq
+        if all_threads:
+            cmd = "-exec-interrupt --all"
+            wait_tid: str | None = None
+        elif thread_id:
+            cmd = f"-exec-interrupt --thread {thread_id}"
+            wait_tid = thread_id
+        else:
+            cmd = "-exec-interrupt"
+            wait_tid = None
+
+        res = await self.send_mi(cmd, timeout=timeout, check=False)
+        if not res.ok and self._proc and self._proc.returncode is None:
+            with contextlib.suppress(OSError, ValueError):
                 if os.name == "nt":
                     sig = getattr(signal, "CTRL_BREAK_EVENT", None)
                     if sig is not None:
                         self._proc.send_signal(sig)
                 else:
                     self._proc.send_signal(signal.SIGINT)
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except TimeoutError:
-            if fut in self._stop_waiters:
-                self._stop_waiters.remove(fut)
+        try:
+            return await self.wait_for_stop(timeout=timeout, after_seq=seq, thread_id=wait_tid)
+        except GdbMiError:
             # One fallback signal attempt
             if self._proc and self._proc.returncode is None:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, ValueError):
                     if os.name == "nt":
                         sig = getattr(signal, "CTRL_BREAK_EVENT", None)
                         if sig is not None:
                             self._proc.send_signal(sig)
                     else:
                         self._proc.send_signal(signal.SIGINT)
-            return await self.wait_for_stop(timeout=2.0)
+            return await self.wait_for_stop(timeout=2.0, after_seq=seq, thread_id=wait_tid)
 
     async def read_memory_bytes(self, address: int, length: int, timeout: float = 10.0) -> bytes:
         """Read raw bytes via -data-read-memory-bytes (works while running in mi-async/non-stop)."""

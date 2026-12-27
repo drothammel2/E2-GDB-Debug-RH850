@@ -62,6 +62,7 @@ async def test_mcp_server_end_to_end(tmp_path: Path):
                 "import_launch_config",
                 "inspect_fsp_project",
                 "connect_target",
+                "smoke_test_target",
                 "analyze_rh850_fault",
                 "get_debug_snapshot",
                 "read_peripheral_register",
@@ -142,5 +143,11 @@ async def test_mcp_server_end_to_end(tmp_path: Path):
             # Disconnect cleanly
             disc_res = await client.call_tool("disconnect_target", {})
             assert disc_res.is_error is False
+
+            # Run end-to-end smoke test tool
+            st_res = await client.call_tool("smoke_test_target", {})
+            assert st_res.is_error is False
+            st_data = _extract_json(st_res)
+            assert st_data["ok"] is True
     finally:
         await session.shutdown()
